@@ -277,6 +277,10 @@ earmark doctor                                   # remote_transcription: whisper
 отвечает ли сервер. `earmark transcribe <id> --local` всё же расшифрует одну запись на Mac; для этого
 нужна локальная модель (`earmark model download`).
 
+В Windows с WSL2 обновление драйвера NVIDIA ломает CUDA в уже запущенной WSL, пока не сделать
+`wsl --shutdown`. В [`server/windows/`](server/windows/) лежит watchdog для Планировщика заданий:
+он делает этот перезапуск, когда не отвечают и сервер, и GPU в WSL, а задача не идёт.
+
 ## Агенты
 
 - **Claude Code** работает с CLI через skill. `make install-skill` делает симлинк

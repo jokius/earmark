@@ -284,6 +284,10 @@ The same switch and URL are in Settings, which also shows whether the server ans
 `earmark transcribe <id> --local` transcribes one recording on the Mac anyway; it needs the local
 model (`earmark model download`).
 
+On Windows with WSL2, an NVIDIA driver update breaks CUDA in a WSL that is already running, until
+`wsl --shutdown`. [`server/windows/`](server/windows/) has a Task Scheduler watchdog that does
+this restart when the server and the GPU in WSL both fail and no job is running.
+
 ## Agents
 
 - **Claude Code** drives the CLI through a skill. `make install-skill` links `skills/earmark`

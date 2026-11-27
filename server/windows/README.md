@@ -33,8 +33,22 @@ automatic logon and lock the screen at logon.
 
 ## Install
 
+**These scripts have not run in PowerShell yet.** They were checked only by reading them, and only
+the shell part of the busy check ran against a live server. So start with one run by hand with
+`-DryRun` and read the log. Register the task, which runs without `-DryRun`, only after that log
+looks right.
+
 Copy this folder to the Windows PC. As the Windows user who owns the WSL distro, in a normal (not
-elevated) PowerShell, run:
+elevated) PowerShell, run from that folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\earmark-watchdog.ps1 -DryRun   # every check, nothing changed
+Get-Content "$env:LOCALAPPDATA\earmark-watchdog\watchdog.log" -Tail 20
+```
+
+On a healthy server the log has one line with `health ok, gpu <GPU>`, `gpu ok, GPU 0: ...`,
+`job.json running: none` and `keep-alive 'WSL keepalive': Running`, then `nothing to do`. If that
+looks right, register the task:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\register-earmark-watchdog.ps1   # -Distro Ubuntu-24.04 -KeepaliveTask 'WSL keepalive' -Port 8178

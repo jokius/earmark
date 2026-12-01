@@ -59,11 +59,11 @@ private func makeConfig(
 
 private func decide(
     _ now: String, _ meetings: [Meeting], config: Config = makeConfig(), handled: Set<OccurrenceKey> = [],
-    rearmable: Set<OccurrenceKey> = [], callActive: Bool = false, current: ActiveRecording? = nil
+    rearmable: Set<OccurrenceKey> = [], callApps: [String] = [], current: ActiveRecording? = nil
 ) -> SchedulerDecision {
     RecordingScheduler.decide(
         now: at(now), meetings: meetings, config: config, handled: handled, rearmable: rearmable,
-        callActive: callActive, current: current)
+        callApps: callApps, current: current)
 }
 
 @Suite("RecordingScheduler: когда начинать авто-запись")
@@ -166,9 +166,9 @@ struct RecordingSchedulerTests {
     @Test("rearmable стартует снова, но только при активном созвоне")
     func rearm() {
         let key = Self.standup.key
-        #expect(decide("10:15:00", [Self.standup], rearmable: [key], callActive: false) == .none)
+        #expect(decide("10:15:00", [Self.standup], rearmable: [key], callApps: []) == .none)
         #expect(
-            decide("10:15:00", [Self.standup], rearmable: [key], callActive: true) == .start(Self.standup))
+            decide("10:15:00", [Self.standup], rearmable: [key], callApps: ["Zoom"]) == .start(Self.standup))
     }
 
     @Test("перекрытие: раньше start, при равенстве — календарь раньше в списке")
@@ -207,12 +207,20 @@ struct RecordingSchedulerTests {
     }
 }
 
+/// Звонилка `app` держит микрофон с `from` до `to` (не включая).
+private struct Call {
+    let app: String
+    let from: String
+    let to: String
+}
+
 @Suite("RecordingScheduler: пока идёт запись")
 struct SchedulerTimelineTests {
     /// Гоняет decide раз в секунду и применяет решения так, как SchedulerDriver: после старта —
     /// handled, текущая запись — новая. Стоп-правила не моделируются: запись идёт, пока её не сменит
-    /// следующее событие. Журнал — «start|switch <title> [<календарь>] @HH:mm:ss».
-    private func run(from: String, to: String, _ meetings: [Meeting]) -> [String] {
+    /// следующее событие. `calls` — кто держит микрофон; без них созвона нет вовсе.
+    /// Журнал — «start|switch <title> [<календарь>] @HH:mm:ss».
+    private func run(from: String, to: String, _ meetings: [Meeting], calls: [Call] = []) -> [String] {
         let config = makeConfig()
         let end = at(to)
         var handled: Set<OccurrenceKey> = []
@@ -220,9 +228,10 @@ struct SchedulerTimelineTests {
         var log: [String] = []
         var now = at(from)
         while now <= end {
+            let apps = calls.filter { at($0.from) <= now && now < at($0.to) }.map(\.app)
             let decision = RecordingScheduler.decide(
                 now: now, meetings: meetings, config: config, handled: handled, rearmable: [],
-                callActive: true, current: current)
+                callApps: apps, current: current)
             switch decision {
             case .none:
                 break
@@ -232,6 +241,8 @@ struct SchedulerTimelineTests {
                 handled.insert(meeting.key)
                 current = ActiveRecording(trigger: .calendar, key: meeting.key, startedAt: now)
             }
+            // Как ActivityTracker.callAppsSeen.first: первая звонилка, которую запись увидела.
+            if current?.callApp == nil { current?.callApp = apps.first }
             now += 1
         }
         return log
@@ -254,6 +265,40 @@ struct SchedulerTimelineTests {
             from: "09:58:00", to: "10:31:00",
             [meeting("Standup", "10:00:00", "10:30:00"), meeting("Planning", "10:30:00", "11:00:00")])
         #expect(log == ["start Standup [Work] @09:59:00", "switch Planning [Work] @10:30:00"])
+    }
+
+    @Test("тот же звонок идёт дальше: начало следующего события его не режет (MY-260)")
+    func sameCallOutlivesNextStart() {
+        // Двухчасовой созвон, внутри — 15-минутное событие без своего звонка.
+        let log = run(
+            from: "09:58:00", to: "12:01:00",
+            [meeting("Review", "10:00:00", "12:00:00"), meeting("Survey", "11:00:00", "11:15:00")],
+            calls: [Call(app: "Teams", from: "09:59:30", to: "11:56:46")])
+        #expect(log == ["start Review [Work] @09:59:00"])
+    }
+
+    @Test("затянувшийся созвон, следующий в той же звонилке: переключение, когда первый отпустил микрофон")
+    func sameAppNextCallAfterGap() {
+        let log = run(
+            from: "09:58:00", to: "10:40:00",
+            [meeting("Standup", "10:00:00", "10:30:00"), meeting("Planning", "10:30:00", "11:00:00")],
+            calls: [
+                Call(app: "Teams", from: "09:59:30", to: "10:33:00"),
+                Call(app: "Teams", from: "10:33:05", to: "11:00:00"),
+            ])
+        #expect(log == ["start Standup [Work] @09:59:00", "switch Planning [Work] @10:33:00"])
+    }
+
+    @Test("следующий звонок в другой звонилке, первый ещё не закрыт: переключение в начале события")
+    func otherAppTakesOver() {
+        let log = run(
+            from: "09:58:00", to: "11:20:00",
+            [meeting("Daily", "10:00:00", "10:30:00"), meeting("Sync", "11:00:00", "11:15:00", in: personal)],
+            calls: [
+                Call(app: "Teams", from: "09:59:30", to: "10:59:50"),
+                Call(app: "Chrome", from: "10:59:30", to: "11:20:00"),
+            ])
+        #expect(log == ["start Daily [Work] @09:59:00", "switch Sync [Personal] @11:00:00"])
     }
 
     @Test("две встречи в одно время: выбор на пре-ролле держится и в момент start")

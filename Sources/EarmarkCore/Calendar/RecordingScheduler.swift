@@ -8,11 +8,14 @@ public struct ActiveRecording: Equatable, Sendable {
     /// Событие записи; у ручной записи без события — nil.
     public var key: OccurrenceKey?
     public var startedAt: Date
+    /// Звонилка, первой взявшая микрофон в этой записи, — её созвон запись и ведёт; nil — созвона ещё не было.
+    public var callApp: String?
 
-    public init(trigger: RecordingTrigger, key: OccurrenceKey?, startedAt: Date) {
+    public init(trigger: RecordingTrigger, key: OccurrenceKey?, startedAt: Date, callApp: String? = nil) {
         self.trigger = trigger
         self.key = key
         self.startedAt = startedAt
+        self.callApp = callApp
     }
 }
 
@@ -20,7 +23,8 @@ public enum SchedulerDecision: Equatable, Sendable {
     case none
     /// Начать авто-запись этого события.
     case start(Meeting)
-    /// Финализировать текущую авто-запись с причиной next_event и начать эту.
+    /// Финализировать текущую авто-запись с причиной next_event и начать эту: событие началось, а созвон
+    /// текущей записи кончился или микрофон взял другой.
     case switchTo(Meeting)
 }
 
@@ -61,11 +65,12 @@ public enum RecordingScheduler {
     ///
     /// Кандидаты — события включённых календарей, которые `shouldRecord`, в окне
     /// `start − lead(календаря) ≤ now < end`, не handled; rearmable — только при активном созвоне.
+    /// `callApps` — звонилки, держащие микрофон сейчас; пусто — созвона нет.
     /// Сырой список из EventKit можно отдавать как есть: дедуп по календарям делается здесь же.
     /// Семь параметров — цена чистоты: всё состояние на входе, поэтому решение проверяется таблицей.
     public static func decide(  // swiftlint:disable:this function_parameter_count
         now: Date, meetings: [Meeting], config: Config, handled: Set<OccurrenceKey>,
-        rearmable: Set<OccurrenceKey>, callActive: Bool, current: ActiveRecording?
+        rearmable: Set<OccurrenceKey>, callApps: [String], current: ActiveRecording?
     ) -> SchedulerDecision {
         guard config.autoRecord else { return .none }
         let order = config.calendars
@@ -76,7 +81,7 @@ public enum RecordingScheduler {
             // handled — уже записано, либо стоп был окончательным. rearmable — стоп no_call или sleep:
             // стартуем снова, только когда созвон правда пошёл, иначе это была бы та же пустая запись.
             if handled.contains(meeting.key) { return false }
-            if rearmable.contains(meeting.key) { return callActive }
+            if rearmable.contains(meeting.key) { return !callApps.isEmpty }
             return true
         }
 
@@ -93,6 +98,12 @@ public enum RecordingScheduler {
         let since = max(current.startedAt, current.key?.start ?? current.startedAt)
         let next = candidates.filter { $0.key != current.key && $0.start <= now && $0.start > since }
         guard let target = next.min(by: { precedes($0, $1, order: order) }) else { return .none }
+        // Созвон записи идёт дальше — микрофон держит та же звонилка, и только она: начало B его не режет,
+        // иначе затянувшаяся встреча рвалась бы надвое и вторая половина шла бы под чужим названием
+        // (MY-260). Переключаемся, как только звонилка отпустила микрофон (B в той же звонилке начнётся
+        // уже в B) или его взяла другая (это звонок B). Ссылку звонка не знаем: в EventKit она у события,
+        // а не у созвона, где сидит человек.
+        if let app = current.callApp, callApps == [app] { return .none }
         return .switchTo(target)
     }
 

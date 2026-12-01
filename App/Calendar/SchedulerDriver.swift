@@ -103,9 +103,10 @@ final class SchedulerDriver {
 
         let decision = RecordingScheduler.decide(
             now: now, meetings: meetings, config: config, handled: state.handled, rearmable: state.rearmable,
-            callActive: callActive(now: now),
+            callApps: callApps(now: now),
             current: current.map {
-                ActiveRecording(trigger: $0.trigger, key: eventKeys[$0.id], startedAt: $0.startedAt)
+                ActiveRecording(
+                    trigger: $0.trigger, key: eventKeys[$0.id], startedAt: $0.startedAt, callApp: $0.callApps.first)
             })
         switch decision {
         case .none:
@@ -250,10 +251,11 @@ final class SchedulerDriver {
         }
     }
 
-    /// Отставший сэмпл (монитор встал) — не повод стартовать запись по re-arm.
-    private func callActive(now: Date) -> Bool {
-        guard let lastSample, now.timeIntervalSince(lastSample.now) < 5 else { return false }
-        return lastSample.callActive
+    /// Звонилки, держащие микрофон. Отставший сэмпл (монитор встал) — пусто: не повод стартовать запись
+    /// по re-arm и не повод держать запись после начала следующего события.
+    private func callApps(now: Date) -> [String] {
+        guard let lastSample, now.timeIntervalSince(lastSample.now) < 5 else { return [] }
+        return lastSample.callApps
     }
 
     private func save() {

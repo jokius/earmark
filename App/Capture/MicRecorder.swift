@@ -33,11 +33,19 @@ final class MicRecorder: @unchecked Sendable {
     /// Пачка уведомлений при переключении устройства — один рестарт.
     static let restartDebounce: TimeInterval = 0.5
     static let retryDelay: TimeInterval = 2
+    /// Дольше start и stop не ждут `control`: их зовут с main actor, а AVAudioEngine в `control` может висеть
+    /// часами. 01.12.2026 рестарт после смены default input простоял в engine.inputNode 2 ч 15 мин, пока новое
+    /// default-устройство не пропало, и stop держал main 74 минуты.
+    static let controlWaitLimit: TimeInterval = 3
 
     private static let log = Logger(subsystem: EarmarkPaths.bundleID, category: "mic")
 
-    private let control = DispatchQueue(label: "com.konayre.earmark.mic")
+    /// Не private: тест занимает её вызовом, который не возвращается, — так она выглядела 01.12.2026.
+    let control = DispatchQueue(label: "com.konayre.earmark.mic")
     private let writeQueue = DispatchQueue(label: "com.konayre.earmark.mic.write", qos: .userInitiated)
+    /// Номер записи: start и stop меняют его сразу, не дожидаясь `control`. Старт, до которого очередь дошла
+    /// уже после stop своей записи, по нему видит, что поднимать нечего.
+    private let session = Atomic<Int>(0)
     private let level = Atomic<Float>(0)
     private let firstHostTime = Atomic<UInt64>(0)
     /// Host time последнего вызова тапа: живой ли движок, который уверяет, что работает.
@@ -91,11 +99,17 @@ final class MicRecorder: @unchecked Sendable {
     }
     var isRunning: Bool { running.load(ordering: .relaxed) }
 
+    /// Очередь занята дольше `controlWaitLimit` (висит в CoreAudio) — не ошибка: микрофон поднимется, когда она
+    /// освободится, если запись к тому времени ещё идёт, а сведение закроет его опоздание тишиной.
     func start(writer: CAFWriter) throws(EarmarkError) {
-        try control.sync { () -> Result<Void, EarmarkError> in
-            guard self.writer == nil else { return .success(()) }
-            level.store(0, ordering: .relaxed)
-            firstHostTime.store(0, ordering: .relaxed)
+        let id = session.add(1, ordering: .relaxed).newValue
+        // Здесь, а не в `control`: stopNow читает startHostTime этой записи, даже если очередь так и не
+        // освободилась.
+        level.store(0, ordering: .relaxed)
+        firstHostTime.store(0, ordering: .relaxed)
+        let started = control.sync(waitingAtMost: Self.controlWaitLimit) {
+            [self] () -> Result<Void, EarmarkError> in
+            guard self.writer == nil, session.load(ordering: .relaxed) == id else { return .success(()) }
             writeQueue.sync {
                 accepting = true
                 windowSum = 0
@@ -115,12 +129,19 @@ final class MicRecorder: @unchecked Sendable {
             listenForDefaultInput()
             running.store(true, ordering: .relaxed)
             return .success(())
-        }.get()
+        }
+        guard let started else {
+            Self.log.error("mic: the queue is stuck in CoreAudio, the microphone starts when it frees up")
+            return
+        }
+        try started.get()
     }
 
     /// Останавливает движок и дожидается записи уже пришедших буферов: после возврата writer можно закрывать.
+    /// Очередь висит в CoreAudio — движок остановится, когда она освободится, а в writer он уже не попадёт.
     func stop() {
-        control.sync {
+        session.add(1, ordering: .relaxed)
+        let stopped: Void? = control.sync(waitingAtMost: Self.controlWaitLimit) { [self] in
             guard writer != nil else { return }
             pendingRestart?.cancel()
             pendingRestart = nil
@@ -128,6 +149,10 @@ final class MicRecorder: @unchecked Sendable {
             detach()
             writer = nil
             running.store(false, ordering: .relaxed)
+        }
+        if stopped == nil {
+            running.store(false, ordering: .relaxed)
+            Self.log.error("mic: the queue is stuck in CoreAudio, stopping without it")
         }
         // Барьер: всё, что тап отдал до этой точки, уже в файле; опоздавшие буферы отбросит `accepting`.
         writeQueue.sync { accepting = false }
@@ -435,6 +460,26 @@ final class MicRecorder: @unchecked Sendable {
         windowSum = 0
         windowFrames = 0
     }
+}
+
+extension DispatchQueue {
+    /// sync с потолком ожидания: nil — очередь занята дольше `limit`, и `work` выполнится позже, в свой черёд.
+    fileprivate func sync<T>(waitingAtMost limit: TimeInterval, execute work: @escaping @Sendable () -> T)
+        -> T?
+    {
+        let done = DispatchSemaphore(value: 0)
+        let result = SyncResult<T>()
+        async {
+            result.value = work()
+            done.signal()
+        }
+        return done.wait(timeout: .now() + limit) == .success ? result.value : nil
+    }
+}
+
+/// Пишет очередь, читает вызывающий после семафора: тот и упорядочивает доступ.
+private final class SyncResult<T>: @unchecked Sendable {
+    var value: T?
 }
 
 /// Состояние одного движка, нужное блоку тапа. Тап вызывается последовательно на одном потоке, поэтому

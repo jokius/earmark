@@ -196,15 +196,18 @@ final class MicRecorder: @unchecked Sendable {
         }
     }
 
-    /// Новый AVAudioEngine на микрофоне звонилки или текущем default input: старый после смены устройства
-    /// на нём и остался бы.
+    /// Новый AVAudioEngine на микрофоне звонилки или текущем default input: на старте записи и когда переключить
+    /// прежний движок не вышло (switchInPlace).
     private func attach() throws(EarmarkError) {
         guard let writer else { return }
         let fallback = AudioProcessList.defaultInputDevice()
         let engine = AVAudioEngine()
         let input = engine.inputNode
         boundWanted = false
-        // Default движок берёт сам; другое устройство — только явно и до чтения формата.
+        // Устройство — только явно и до чтения формата, default тоже: сам движок берёт не микрофон, а приватный
+        // CADefaultDeviceAggregate из default input и default output, и часы ему задаёт выход (замер 02.12.2026:
+        // USB-микрофон 48 kHz шёл через агрегат с BT-наушниками в 44.1 kHz), и микрофон зависел бы от выхода.
+        // Default не привязался — остаёмся на агрегате, как раньше.
         if let wanted, wanted != fallback {
             do {
                 try input.auAudioUnit.setDeviceID(wanted)
@@ -212,6 +215,8 @@ final class MicRecorder: @unchecked Sendable {
             } catch {
                 refuse(wanted, because: error.localizedDescription)
             }
+        } else if let fallback {
+            try? input.auAudioUnit.setDeviceID(fallback)
         }
         let device = wanted ?? fallback
         guard let format = Self.deviceFormat(of: input), format.sampleRate > 0 else {
@@ -307,6 +312,35 @@ final class MicRecorder: @unchecked Sendable {
         return true
     }
 
+    /// Тот же движок на `target`: AUHAL переходит с устройства на устройство. Новый движок сначала собирает
+    /// агрегат на default-устройствах (attach), и 01.12.2026 такая сборка посреди смены устройств простояла
+    /// 2 ч 15 мин. false — не вышло, нужна пересборка.
+    private func switchInPlace(_ engine: AVAudioEngine, to target: AudioObjectID) -> Bool {
+        guard let writer else { return false }
+        engine.stop()
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        do {
+            try input.auAudioUnit.setDeviceID(target)
+        } catch {
+            return false
+        }
+        guard let format = Self.deviceFormat(of: input), format.sampleRate > 0 else { return false }
+        do throws(EarmarkError) {
+            try installTap(on: input, format: format, writer: writer)
+        } catch {
+            return false
+        }
+        do {
+            try engine.start()
+        } catch {
+            return false
+        }
+        device = target
+        inputFormat = format
+        return true
+    }
+
     /// Микрофон звонилки не поднялся: пишем default и к этому устройству до конца записи не возвращаемся.
     private func refuse(_ device: AudioObjectID, because reason: String) {
         refused.insert(device)
@@ -358,6 +392,16 @@ final class MicRecorder: @unchecked Sendable {
             restartInPlace(engine)
         {
             Self.log.info("mic: \(reason, privacy: .public), the engine stopped, started it again in place")
+            return
+        }
+        if let engine, let target = wanted ?? AudioProcessList.defaultInputDevice(),
+            switchInPlace(engine, to: target)
+        {
+            Self.log.info(
+                """
+                mic: \(reason, privacy: .public), the engine moved to \(Self.describe(target), privacy: .public) \
+                in place, \(self.inputFormat?.sampleRate ?? 0, privacy: .public) Hz
+                """)
             return
         }
         Self.log.warning(

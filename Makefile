@@ -23,6 +23,9 @@ APP        = $(DERIVED)/Build/Products/$(CONFIG)/Earmark.app
 DEST      := platform=macOS,arch=$(shell uname -m)
 SOURCES   := App CLI Sources Tests Package.swift
 INSTALLED := /Applications/Earmark.app
+# open отдаёт app окружение вызывающего. В чате агента Orca там ORCA_PROVIDER_TREE, а обёртка чата,
+# закрывая его, убивает SIGKILL каждый процесс с этой меткой: Earmark умер бы вместе с чатом.
+OPEN_APP  := env -u ORCA_PROVIDER_TREE open
 CLI_LINK  := $(HOME)/.local/bin/earmark
 
 .DEFAULT_GOAL := build
@@ -61,7 +64,7 @@ install: build
 	ln -sf "$(INSTALLED)/Contents/Helpers/earmark" "$(CLI_LINK)"
 	"$(CLI_LINK)" help > /dev/null && echo "CLI runs"
 	@echo "installed: $(INSTALLED), CLI: $(CLI_LINK)"
-	open -g "$(INSTALLED)"  # -g: без фокуса, ставить можно посреди созвона
+	$(OPEN_APP) -g "$(INSTALLED)"  # -g: без фокуса, ставить можно посреди созвона
 
 # Symlink удаляем, только если он наш: чужой earmark в ~/.local/bin не трогаем.
 uninstall:
@@ -92,7 +95,7 @@ clean:
 	rm -rf $(PROJECT) $(DERIVED) .build
 
 run: build
-	open "$(APP)"
+	$(OPEN_APP) "$(APP)"
 
 .PHONY: install-skill
 

@@ -48,6 +48,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var terminateSignal: (any DispatchSourceSignal)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Пара к «exiting» в applicationWillTerminate. Старт без неё в журнале — SIGKILL или падение:
+        // их приложение не перехватит, и по-другому этого не увидеть.
+        logger.notice("started, pid \(ProcessInfo.processInfo.processIdentifier)")
+        if ProcessInfo.processInfo.environment["ORCA_PROVIDER_TREE"] != nil {
+            logger.warning(
+                "launched with ORCA_PROVIDER_TREE: Orca will SIGKILL Earmark when that agent chat closes")
+        }
         // App, поднятый хостом тестов, не должен трогать конфиг, login item и тем более запись.
         guard !TestEnvironment.isRunningTests else {
             logger.notice("test environment: services are not started")
@@ -57,7 +64,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // applicationWillTerminate: CAF записи не закрыты, а воркер транскрипции, которого никто
         // не остановил, тратит одну из трёх попыток. Переводим сигнал в обычный выход.
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        source.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        source.setEventHandler { [logger] in
+            logger.notice("SIGTERM, exiting")
+            MainActor.assumeIsolated { NSApp.terminate(nil) }
+        }
         // Источник раньше SIG_IGN, как у воркера: сигнал в этом окне просто убьёт процесс, а не потеряется.
         source.resume()
         signal(SIGTERM, SIG_IGN)
@@ -77,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        logger.notice("exiting, pid \(ProcessInfo.processInfo.processIdentifier)")
         model.shutdown()
     }
 

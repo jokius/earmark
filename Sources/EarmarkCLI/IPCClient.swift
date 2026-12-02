@@ -46,9 +46,20 @@ public struct IPCClient: Sendable {
     /// Поднимает app через LaunchServices. Бинарь app напрямую не запускаем никогда:
     /// TCC приписал бы микрофон и календарь терминалу или агенту, из которого позвали CLI (§3.1).
     public static func openApp() throws {
+        try open(["-g", "-b", EarmarkPaths.bundleID])
+    }
+
+    /// `/usr/bin/open` с этими аргументами. Отдельно от openApp, чтобы тест запускал пробный .app,
+    /// а не настоящий Earmark.
+    static func open(
+        _ arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-g", "-b", EarmarkPaths.bundleID]
+        open.arguments = arguments
+        // open отдаёт app окружение вызывающего. В чате агента Orca там ORCA_PROVIDER_TREE, а обёртка
+        // чата, закрывая его, убивает SIGKILL каждый процесс с этой меткой: app умер бы вместе с чатом.
+        open.environment = environment.filter { $0.key != "ORCA_PROVIDER_TREE" }
         // Потоки CLI ребёнку не отдаём: в `earmark mcp` stdin — это протокол, а stderr агент
         // парсит как JSON, и текст open («LSCopyApplicationURLsForBundleIdentifier() failed…»,
         // когда app не установлен) сломал бы его. Stderr ловим и кладём в текст ошибки.
@@ -64,7 +75,7 @@ public struct IPCClient: Sendable {
             let detail = (String(bytes: output, encoding: .utf8) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             throw EarmarkError.appNotRunning(
-                "open -b \(EarmarkPaths.bundleID) exited with code \(open.terminationStatus): "
+                "open \(arguments.joined(separator: " ")) exited with code \(open.terminationStatus): "
                     + (detail.isEmpty ? "is Earmark.app installed?" : detail))
         }
     }

@@ -130,15 +130,22 @@ struct MicDiagnosticsTests {
             if line.contains("phase=stop") { stopped.signal() }
         }
         let first = try #require(run.begin(.attach))
+        run.activateTap(first)
         first.stage(.startFailed, errorCode: -1)
         run.reportResult(first)
         let second = try #require(run.begin(.move))
+        run.activateTap(second)
         second.stage(.started)
         run.reportResult(second)
+        let probe = try #require(run.begin(.check))
+        probe.stage(.unchanged)
+        run.reportResult(probe)
         #expect(timed.wait(timeout: .now() + 6) == .success)
-        #expect(run.end() === second)
+        let attempts = run.end()
+        #expect(attempts.count == 3)
+        #expect(attempts.last === probe)
         #expect(run.begin(.retry) == nil)
-        run.reportStop(second, controlCompleted: false)
+        run.reportStop(attempts, controlCompleted: false)
         #expect(stopped.wait(timeout: .now() + 3) == .success)
         let log = events.withLock { $0.map(fields) }
         #expect(log.filter { $0["phase"] == "after_2.5s" }.map { $0["attempt"] } == ["2"])
@@ -166,7 +173,109 @@ struct MicDiagnosticsTests {
         #expect(pending.wait(timeout: .now() + 6) == .success)
         let log = events.withLock { $0.map(fields) }
         #expect(log.contains { $0["session"] == "12" && $0["stage"] == "opening" && $0["gen"] == "-" })
-        #expect(run.end() === attempt)
+        #expect(run.end().first === attempt)
+    }
+
+    @Test func stopIncludesOlderTapsAndLateChangesStaySeparate() throws {
+        let events = Mutex<[String]>([])
+        let sampled = DispatchSemaphore(value: 0)
+        let stopped = DispatchSemaphore(value: 0)
+        let late = DispatchSemaphore(value: 0)
+        let drained = DispatchSemaphore(value: 0)
+        let run = MicDiagnosticSession(id: 13) { line in
+            events.withLock { $0.append(line) }
+            if line.contains("gen=1 phase=after_2.5s") { sampled.signal() }
+            if line.contains("gen=3 phase=stop") { stopped.signal() }
+            if line.contains("gen=3 phase=late"), line.contains("late_reject_frames=4096"),
+                line.contains("late_drop_frames=64")
+            {
+                late.signal()
+                if line.contains("settled=true") { drained.signal() }
+            }
+        }
+        let format = try format(rate: 48_000)
+        let url = temporaryCAF()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try CAFWriter(url: url, format: format)
+        let recorder = MicRecorder()
+        let input = try buffer(format: format, input: .tone)
+        recorder.startAcceptingBuffers()
+        let host = AudioGetCurrentHostTime()
+        let first = try makeTap(in: run, generation: 1, writer: writer)
+        try push(input, at: 0, from: host, tap: first, to: recorder)
+        #expect(sampled.wait(timeout: .now() + 6) == .success)
+        let second = try makeTap(in: run, generation: 2, writer: writer)
+        try push(input, at: 12_000, from: host, tap: second, to: recorder)
+        try push(input, at: 4_096, from: host, tap: first, to: recorder)
+        var third: TapContext? = try makeTap(in: run, generation: 3, writer: writer)
+        try push(input, at: 20_000, from: host, tap: #require(third), to: recorder)
+        try push(input, at: 16_096, from: host, tap: second, to: recorder)
+        recorder.stop()
+        let attempts = run.end()
+        recorder.writeQueue.sync { run.reportStop(attempts, controlCompleted: true) }
+        #expect(stopped.wait(timeout: .now() + 4) == .success)
+        try push(input, at: 24_096, from: host, tap: #require(third), to: recorder)
+        third?.diagnostic?.dropped(64)
+        #expect(late.wait(timeout: .now() + 4) == .success)
+        third = nil
+        #expect(drained.wait(timeout: .now() + 4) == .success)
+        try writer.close()
+
+        let log = events.withLock { $0.map(fields) }
+        let cutoff = log.filter { $0["phase"] == "stop" }
+        #expect(cutoff.map { $0["gen"] } == ["1", "2", "3"])
+        #expect(cutoff.map { $0["written"] } == ["8192", "8192", "4096"])
+        #expect(cutoff.map { $0["pad"] } == ["0", "7904", "0"])
+        #expect(cutoff.last?["reject_frames"] == "0")
+        #expect(writer.framesWritten == 28_384)
+        #expect(log.contains { $0["phase"] == "late" && $0["gen"] == "3" && $0["late_written"] == "0" })
+    }
+
+    @Test func closedWriterFailsOnPaddingBeforeAnyPCMWrite() throws {
+        let format = try format(rate: 48_000)
+        let url = temporaryCAF()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try CAFWriter(url: url, format: format)
+        let run = MicDiagnosticSession(id: 14) { _ in /* No logging in the padding test. */ }
+        let recorder = MicRecorder()
+        recorder.startAcceptingBuffers()
+        let input = try buffer(format: format, input: .tone)
+        let host = AudioGetCurrentHostTime()
+        let first = try makeTap(in: run, generation: 1, writer: writer)
+        try push(input, at: 0, from: host, tap: first, to: recorder)
+        try writer.close()
+        let second = try makeTap(in: run, generation: 2, writer: writer)
+        try push(input, at: 48_000, from: host, tap: second, to: recorder)
+        recorder.stop()
+        let probe = try #require(second.diagnostic)
+        let failed = probe.counters()
+        #expect(failed.output.frames == 4096)
+        #expect(failed.paddingFailures == 1)
+        #expect(failed.paddingFrames == 0)
+        #expect(failed.writeAttempts == 0)
+        #expect(failed.writeFailures == 0)
+    }
+
+    private func makeTap(in run: MicDiagnosticSession, generation: Int, writer: CAFWriter) throws
+        -> TapContext
+    {
+        let attempt = try #require(run.begin(generation == 1 ? .attach : .move))
+        let format = writer.clientFormat
+        attempt.tapInstalled(generation: generation, format: format, writer: format, converts: false)
+        let tap = TapContext(
+            generation: generation, writer: writer, converter: nil, target: format, diagnostic: attempt)
+        run.activateTap(attempt)
+        attempt.stage(.started)
+        run.reportResult(attempt)
+        return tap
+    }
+
+    private func push(
+        _ input: AVAudioPCMBuffer, at frame: Int, from host: UInt64, tap: TapContext, to recorder: MicRecorder
+    ) throws {
+        let timestamp = host + UInt64((Double(frame) * AudioGetHostClockFrequency() / 48_000).rounded())
+        let owned = try #require(tap.own(input, hostTime: timestamp))
+        recorder.writeQueue.sync { recorder.write(owned, hostTime: timestamp, tap: tap) }
     }
 
     private func format(rate: Double) throws -> AVAudioFormat {

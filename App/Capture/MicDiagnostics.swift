@@ -14,6 +14,16 @@ final class MicDiagnosticSession: Sendable {
         var number = 0
         var open = true
         var current: MicDiagnosticAttempt?
+        var activeTap: MicDiagnosticAttempt?
+        var taps: [MicDiagnosticAttempt] = []
+    }
+
+    private struct StopCheckpoint {
+        let attempt: MicDiagnosticAttempt
+        let cutoff: UInt64
+        let initial: MicDiagnosticAttempt.Counters
+        let settled: Bool
+        var last: MicDiagnosticAttempt.Counters
     }
 
     private let state = Mutex(State())
@@ -30,75 +40,124 @@ final class MicDiagnosticSession: Sendable {
     }
 
     func begin(_ operation: MicDiagnosticAttempt.Operation) -> MicDiagnosticAttempt? {
-        let transition = state.withLock { state -> (MicDiagnosticAttempt?, MicDiagnosticAttempt)? in
+        let attempt = state.withLock { state -> MicDiagnosticAttempt? in
             guard state.open else { return nil }
             state.number += 1
-            let previous = state.current
             let next = MicDiagnosticAttempt(session: id, number: state.number, operation: operation)
             state.current = next
-            return (previous, next)
+            return next
         }
-        guard let (previous, next) = transition else { return nil }
-        if let previous {
-            Self.queue.async { [self] in reportProgress(previous, phase: "replaced") }
-        }
-        Self.queue.asyncAfter(deadline: .now() + .milliseconds(2_500)) { [weak self, weak next] in
-            guard let self, let next, state.withLock({ $0.current === next }) else { return }
-            let setup = next.setupSnapshot()
+        guard let attempt else { return nil }
+        Self.queue.asyncAfter(deadline: .now() + .milliseconds(2_500)) { [weak self, weak attempt] in
+            guard let self, let attempt, state.withLock({ $0.current === attempt }) else { return }
+            let setup = attempt.setupSnapshot()
             guard setup.stage.isPending else { return }
-            emit(next.header(phase: "setup_pending", setup: setup))
+            emit(attempt.header(phase: "setup_pending", setup: setup))
         }
-        return next
+        return attempt
+    }
+
+    func activateTap(_ attempt: MicDiagnosticAttempt?) {
+        guard let attempt else { return }
+        let previous = state.withLock { state -> MicDiagnosticAttempt? in
+            guard state.open else { return nil }
+            let previous = state.activeTap
+            state.activeTap = attempt
+            state.taps.append(attempt)
+            return previous
+        }
+        if let previous {
+            Self.queue.async { [self] in emit(previous.line(phase: "replaced")) }
+        }
     }
 
     func reportResult(_ attempt: MicDiagnosticAttempt?) {
         guard let attempt else { return }
         let setup = attempt.setupSnapshot()
+        attempt.setupFinished()
         Self.queue.async { [self] in emit(attempt.header(phase: "result", setup: setup)) }
         guard setup.stage == .started else { return }
         Self.queue.asyncAfter(deadline: .now() + .milliseconds(2_500)) { [weak self, weak attempt] in
-            guard let self, let attempt, state.withLock({ $0.current === attempt }) else { return }
-            reportProgress(attempt, phase: "after_2.5s")
+            guard let self, let attempt, state.withLock({ $0.activeTap === attempt }) else { return }
+            emit(attempt.line(phase: "after_2.5s"))
         }
     }
 
-    /// Invalidate delayed reports before stopping CoreAudio. The caller publishes the final counters after draining writes.
-    func end() -> MicDiagnosticAttempt? {
+    /// Retain every installed generation and the last setup operation for the recorder's write barrier.
+    func end() -> [MicDiagnosticAttempt] {
         state.withLock { state in
             state.open = false
-            let current = state.current
+            var attempts = state.taps
+            if let current = state.current, current !== state.activeTap { attempts.append(current) }
+            state.taps = []
             state.current = nil
-            return current
+            state.activeTap = nil
+            return attempts
         }
     }
 
-    func reportStop(_ attempt: MicDiagnosticAttempt?, controlCompleted: Bool) {
-        guard let attempt else { return }
+    /// Called inside the existing write barrier, after accepting is closed. Only scalar copies are taken here.
+    func reportStop(_ attempts: [MicDiagnosticAttempt], controlCompleted: Bool) {
+        guard !attempts.isEmpty else { return }
+        let cutoff = AudioGetCurrentHostTime()
+        let checkpoints = attempts.map { attempt in
+            let settled = attempt.isSettled
+            let counters = attempt.counters()
+            return StopCheckpoint(
+                attempt: attempt, cutoff: cutoff, initial: counters, settled: settled, last: counters)
+        }
         Self.queue.async { [self] in
             let status = controlCompleted ? "returned" : "timeout"
-            emit("\(attempt.line(phase: "stop")) stop_control=\(status)")
+            for checkpoint in checkpoints {
+                let attempt = checkpoint.attempt
+                let line = attempt.line(phase: "stop", counters: checkpoint.initial)
+                emit(
+                    "\(line) cutoff_ms=\(attempt.stamp.ms(cutoff)) settled=\(checkpoint.settled) stop_control=\(status)"
+                )
+            }
+            reportLate(checkpoints.filter { !$0.settled })
         }
     }
 
-    private func reportProgress(_ attempt: MicDiagnosticAttempt, phase: String) {
-        guard !attempt.progressReported.exchange(true, ordering: .relaxed) else { return }
-        emit(attempt.line(phase: phase))
+    /// A context survives as long as a callback or its queued write can still update it. A timeout can leave
+    /// the engine with a live tap, so check only outstanding contexts and publish changes off both audio queues.
+    private func reportLate(_ checkpoints: [StopCheckpoint]) {
+        let pending = checkpoints.compactMap { checkpoint -> StopCheckpoint? in
+            var checkpoint = checkpoint
+            let attempt = checkpoint.attempt
+            let settled = attempt.isSettled
+            let counters = attempt.counters()
+            if counters != checkpoint.last || settled {
+                let late = counters.delta(from: checkpoint.initial)
+                let header = attempt.header(phase: "late", setup: attempt.setupSnapshot())
+                emit("\(header) cutoff_ms=\(attempt.stamp.ms(checkpoint.cutoff)) settled=\(settled) \(late)")
+                checkpoint.last = counters
+            }
+            return settled ? nil : checkpoint
+        }
+        guard !pending.isEmpty else { return }
+        Self.queue.asyncAfter(deadline: .now() + .seconds(1)) { [self] in reportLate(pending) }
     }
 }
 
 final class MicDiagnosticAttempt: Sendable {
     enum Operation: String, Sendable {
-        case attach, fallback, restart, move, rebuild, retry
+        case attach, fallback, check, restart, move, rebuild, retry, stop
     }
 
     enum Stage: String, Sendable {
-        case queued, opening, binding, readingFormat, installingTap, starting, started
-        case skipped, noInput, bindingFailed, tapFailed, startFailed
+        case queued, drainingWrites, checkingEngine, selectingRoute, opening, openingInput, checkingDevice
+        case binding, readingFormat, installingTap, preparing, starting, describingDevice, listening
+        case unwatching, stoppingEngine, removingTap
+        case started, checked, unchanged, stopped, skipped, noInput, bindingFailed, tapFailed, startFailed
 
         var isPending: Bool {
             switch self {
-            case .queued, .opening, .binding, .readingFormat, .installingTap, .starting: true
-            case .started, .skipped, .noInput, .bindingFailed, .tapFailed, .startFailed: false
+            case .started, .checked, .unchanged, .stopped, .skipped, .noInput, .bindingFailed, .tapFailed,
+                .startFailed:
+                false
+            default:
+                true
             }
         }
     }
@@ -115,12 +174,43 @@ final class MicDiagnosticAttempt: Sendable {
         var errorCode: Int?
     }
 
+    struct Counters: Equatable, Sendable {
+        let input: MicDiagnosticSignal.Snapshot
+        let output: MicDiagnosticSignal.Snapshot
+        let droppedBuffers: Int
+        let droppedFrames: Int
+        let convertedBuffers: Int
+        let convertedFrames: Int
+        let rejectedFrames: Int
+        let writeAttempts: Int
+        let writtenFrames: Int
+        let writeFailures: Int
+        let paddingFrames: Int64
+        let paddingFailures: Int
+        let firstWrite: UInt64
+        let lastWrite: UInt64
+
+        func delta(from initial: Self) -> String {
+            """
+            late_in_buf=\(input.buffers - initial.input.buffers) late_in_frames=\(input.frames - initial.input.frames) \
+            late_convert_buf=\(convertedBuffers - initial.convertedBuffers) \
+            late_convert_frames=\(convertedFrames - initial.convertedFrames) \
+            late_drop_buf=\(droppedBuffers - initial.droppedBuffers) late_drop_frames=\(droppedFrames - initial.droppedFrames) \
+            late_out_frames=\(output.frames - initial.output.frames) late_reject_frames=\(rejectedFrames - initial.rejectedFrames) \
+            late_write_calls=\(writeAttempts - initial.writeAttempts) late_write_fail=\(writeFailures - initial.writeFailures) \
+            late_written=\(writtenFrames - initial.writtenFrames) late_pad=\(paddingFrames - initial.paddingFrames) \
+            late_pad_fail=\(paddingFailures - initial.paddingFailures)
+            """
+        }
+    }
+
     private let session: Int
     private let number: Int
     private let operation: Operation
     private let origin = AudioGetCurrentHostTime()
     private let setup = Mutex(Setup())
-    let progressReported = Atomic<Bool>(false)
+    private let setupDone = Atomic<Bool>(false)
+    private let liveTap = Atomic<Bool>(false)
     let input = MicDiagnosticSignal()
     let output = MicDiagnosticSignal()
     private let droppedBuffers = Atomic<Int>(0)
@@ -132,6 +222,7 @@ final class MicDiagnosticAttempt: Sendable {
     private let writtenFrames = Atomic<Int>(0)
     private let writeFailures = Atomic<Int>(0)
     private let paddingFrames = Atomic<Int64>(0)
+    private let paddingFailures = Atomic<Int>(0)
     private let firstWrite = Atomic<UInt64>(0)
     private let lastWrite = Atomic<UInt64>(0)
 
@@ -147,6 +238,12 @@ final class MicDiagnosticAttempt: Sendable {
         }
     }
 
+    func setupFinished() { setupDone.store(true, ordering: .releasing) }
+    func tapOpened() { liveTap.store(true, ordering: .releasing) }
+    func tapClosed() { liveTap.store(false, ordering: .releasing) }
+
+    var isSettled: Bool { setupDone.load(ordering: .acquiring) && !liveTap.load(ordering: .acquiring) }
+
     func bindingSucceeded(_ succeeded: Bool) {
         setup.withLock { $0.bind = succeeded ? "ok" : "failed" }
     }
@@ -158,6 +255,15 @@ final class MicDiagnosticAttempt: Sendable {
 
     func inputFormat(_ format: AVAudioFormat) {
         setup.withLock { $0.hardware = Self.format(format) }
+    }
+
+    /// Reuse the check the ordinary restart path already made, before stopping or starting the engine.
+    func reuseProbe(_ probe: MicDiagnosticAttempt?) {
+        guard let observed = probe?.setupSnapshot() else { return }
+        setup.withLock {
+            $0.route = observed.route
+            $0.hardware = observed.hardware
+        }
     }
 
     func tapInstalled(generation: Int, format: AVAudioFormat, writer: AVAudioFormat, converts: Bool) {
@@ -189,6 +295,7 @@ final class MicDiagnosticAttempt: Sendable {
     func willWrite() { writeAttempts.wrappingAdd(1, ordering: .relaxed) }
     func failedWrite() { writeFailures.wrappingAdd(1, ordering: .relaxed) }
     func padded(_ count: Int64) { paddingFrames.wrappingAdd(count, ordering: .relaxed) }
+    func failedPadding() { paddingFailures.wrappingAdd(1, ordering: .relaxed) }
 
     func didWrite(_ frames: AVAudioFrameCount, hostTime: UInt64) {
         guard frames > 0 else { return }
@@ -209,18 +316,35 @@ final class MicDiagnosticAttempt: Sendable {
             """
     }
 
-    func line(phase: String) -> String {
-        let stamp = MicDiagnosticClock(origin: origin)
+    var stamp: MicDiagnosticClock { MicDiagnosticClock(origin: origin) }
+
+    func counters() -> Counters {
+        Counters(
+            input: input.snapshot(), output: output.snapshot(),
+            droppedBuffers: droppedBuffers.load(ordering: .relaxed),
+            droppedFrames: droppedFrames.load(ordering: .relaxed),
+            convertedBuffers: convertedBuffers.load(ordering: .relaxed),
+            convertedFrames: convertedFrames.load(ordering: .relaxed),
+            rejectedFrames: rejectedFrames.load(ordering: .relaxed),
+            writeAttempts: writeAttempts.load(ordering: .relaxed),
+            writtenFrames: writtenFrames.load(ordering: .relaxed),
+            writeFailures: writeFailures.load(ordering: .relaxed),
+            paddingFrames: paddingFrames.load(ordering: .relaxed),
+            paddingFailures: paddingFailures.load(ordering: .relaxed),
+            firstWrite: firstWrite.load(ordering: .relaxed), lastWrite: lastWrite.load(ordering: .relaxed))
+    }
+
+    func line(phase: String, counters captured: Counters? = nil) -> String {
+        let captured = captured ?? counters()
         return """
             \(header(phase: phase, setup: setupSnapshot())) \
-            \(input.summary(prefix: "in", stamp: stamp)) \(output.summary(prefix: "out", stamp: stamp)) \
-            drop_buf=\(droppedBuffers.load(ordering: .relaxed)) drop_frames=\(droppedFrames.load(ordering: .relaxed)) \
-            convert_buf=\(convertedBuffers.load(ordering: .relaxed)) convert_frames=\(convertedFrames.load(ordering: .relaxed)) \
-            reject_frames=\(rejectedFrames.load(ordering: .relaxed)) write_calls=\(writeAttempts.load(ordering: .relaxed)) \
-            write_fail=\(writeFailures.load(ordering: .relaxed)) written=\(writtenFrames.load(ordering: .relaxed)) \
-            pad=\(paddingFrames.load(ordering: .relaxed)) \
-            write_first_ms=\(stamp.ms(firstWrite.load(ordering: .relaxed))) \
-            write_last_ms=\(stamp.ms(lastWrite.load(ordering: .relaxed)))
+            \(captured.input.summary(prefix: "in", stamp: stamp)) \(captured.output.summary(prefix: "out", stamp: stamp)) \
+            drop_buf=\(captured.droppedBuffers) drop_frames=\(captured.droppedFrames) \
+            convert_buf=\(captured.convertedBuffers) convert_frames=\(captured.convertedFrames) \
+            reject_frames=\(captured.rejectedFrames) write_calls=\(captured.writeAttempts) \
+            write_fail=\(captured.writeFailures) written=\(captured.writtenFrames) \
+            pad=\(captured.paddingFrames) pad_fail=\(captured.paddingFailures) \
+            write_first_ms=\(stamp.ms(captured.firstWrite)) write_last_ms=\(stamp.ms(captured.lastWrite))
             """
     }
 }
@@ -237,6 +361,27 @@ struct MicDiagnosticClock {
 
 /// Single producer per signal (tap or writeQueue) and asynchronous readers. The two moments publish as one word.
 final class MicDiagnosticSignal: Sendable {
+    struct Snapshot: Equatable, Sendable {
+        let buffers: Int
+        let frames: Int
+        let first: UInt64
+        let last: UInt64
+        let sampleCount: Int
+        let words: UInt64
+
+        func summary(prefix: String, stamp: MicDiagnosticClock) -> String {
+            let mean = Double(Float(bitPattern: UInt32(truncatingIfNeeded: words)))
+            let square = Double(Float(bitPattern: UInt32(words >> 32)))
+            let dc = sampleCount == 0 ? "-" : String(format: "%.8g", mean)
+            let rms = sampleCount == 0 ? "-" : String(format: "%.8g", sqrt(max(0, square - mean * mean)))
+            return """
+                \(prefix)_buf=\(buffers) \(prefix)_frames=\(frames) \
+                \(prefix)_first_ms=\(stamp.ms(first)) \(prefix)_last_ms=\(stamp.ms(last)) \
+                \(prefix)_dc=\(dc) \(prefix)_ac=\(rms)
+                """
+        }
+    }
+
     private let buffers = Atomic<Int>(0)
     private let frames = Atomic<Int>(0)
     private let first = Atomic<UInt64>(0)
@@ -278,17 +423,10 @@ final class MicDiagnosticSignal: Sendable {
         sampled.store(total, ordering: .releasing)
     }
 
-    func summary(prefix: String, stamp: MicDiagnosticClock) -> String {
-        let count = sampled.load(ordering: .acquiring)
-        let words = moments.load(ordering: .relaxed)
-        let mean = Double(Float(bitPattern: UInt32(truncatingIfNeeded: words)))
-        let square = Double(Float(bitPattern: UInt32(words >> 32)))
-        let dc = count == 0 ? "-" : String(format: "%.8g", mean)
-        let rms = count == 0 ? "-" : String(format: "%.8g", sqrt(max(0, square - mean * mean)))
-        return """
-            \(prefix)_buf=\(buffers.load(ordering: .relaxed)) \(prefix)_frames=\(frames.load(ordering: .relaxed)) \
-            \(prefix)_first_ms=\(stamp.ms(first.load(ordering: .relaxed))) \
-            \(prefix)_last_ms=\(stamp.ms(last.load(ordering: .relaxed))) \(prefix)_dc=\(dc) \(prefix)_ac=\(rms)
-            """
+    func snapshot() -> Snapshot {
+        Snapshot(
+            buffers: buffers.load(ordering: .relaxed), frames: frames.load(ordering: .relaxed),
+            first: first.load(ordering: .relaxed), last: last.load(ordering: .relaxed),
+            sampleCount: sampled.load(ordering: .acquiring), words: moments.load(ordering: .relaxed))
     }
 }

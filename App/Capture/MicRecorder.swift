@@ -42,7 +42,8 @@ final class MicRecorder: @unchecked Sendable {
 
     /// Не private: тест занимает её вызовом, который не возвращается, — так она выглядела 01.12.2026.
     let control = DispatchQueue(label: "com.konayre.earmark.mic")
-    private let writeQueue = DispatchQueue(label: "com.konayre.earmark.mic.write", qos: .userInitiated)
+    /// Тесты подают синтетический PCM на ту же очередь, не создавая движок.
+    let writeQueue = DispatchQueue(label: "com.konayre.earmark.mic.write", qos: .userInitiated)
     /// Номер записи: start и stop меняют его сразу, не дожидаясь `control`. Старт, до которого очередь дошла
     /// уже после stop своей записи, по нему видит, что поднимать нечего.
     private let session = Atomic<Int>(0)
@@ -128,25 +129,20 @@ final class MicRecorder: @unchecked Sendable {
                 run?.reportResult(attempt)
                 return .success(())
             }
-            attempt?.stage(.opening)
+            attempt?.stage(.drainingWrites)
             controlDiagnosticRun = run
-            writeQueue.sync {
-                accepting = true
-                windowSum = 0
-                windowFrames = 0
-                reportedWriteError = false
-            }
+            startAcceptingBuffers()
             self.writer = writer
             refused = []
             settle = MicRoute.Settle()
+            attempt?.stage(.selectingRoute)
             wanted = route(current: nil)
             do throws(EarmarkError) {
-                try attachWithFallback(attempt: attempt)
+                try attachWithFallback(attempt: attempt, watchDefaultInput: true)
             } catch {
                 self.writer = nil
                 return .failure(error)
             }
-            listenForDefaultInput()
             running.store(true, ordering: .relaxed)
             return .success(())
         }
@@ -166,24 +162,30 @@ final class MicRecorder: @unchecked Sendable {
             tracked = nil
             return run
         }
-        let attempt = run?.end()
         let stopped: Void? = control.sync(waitingAtMost: Self.controlWaitLimit) { [self] in
             controlDiagnosticRun = nil
             guard writer != nil else { return }
+            let attempt = run?.begin(.stop)
             pendingRestart?.cancel()
             pendingRestart = nil
+            attempt?.stage(.unwatching)
             stopListeningForDefaultInput()
-            detach()
+            detach(attempt: attempt)
             writer = nil
             running.store(false, ordering: .relaxed)
+            attempt?.stage(.stopped)
+            run?.reportResult(attempt)
         }
         if stopped == nil {
             running.store(false, ordering: .relaxed)
             Self.log.error("mic: the queue is stuck in CoreAudio, stopping without it")
         }
+        let attempts = run?.end() ?? []
         // Барьер: всё, что тап отдал до этой точки, уже в файле; опоздавшие буферы отбросит `accepting`.
-        writeQueue.sync { accepting = false }
-        run?.reportStop(attempt, controlCompleted: stopped != nil)
+        writeQueue.sync {
+            accepting = false
+            run?.reportStop(attempts, controlCompleted: stopped != nil)
+        }
     }
 
     /// Входы звонилок с опроса CallActivityMonitor, с любого потока. Во время записи — переезд на микрофон
@@ -214,24 +216,31 @@ final class MicRecorder: @unchecked Sendable {
 
     /// attach, а не поднялся микрофон звонилки — ещё попытка на default. Не поднялся сам default (звонилка
     /// на нём же) — запасного нет: ошибка уходит наверх, на ретрай рестарта.
-    private func attachWithFallback(attempt: MicDiagnosticAttempt?) throws(EarmarkError) {
+    private func attachWithFallback(attempt: MicDiagnosticAttempt?, watchDefaultInput: Bool = false)
+        throws(EarmarkError)
+    {
         do throws(EarmarkError) {
-            try attach(attempt: attempt)
+            try attach(attempt: attempt, watchDefaultInput: watchDefaultInput)
         } catch {
             guard boundWanted, let wanted else { throw error }
+            let fallback = controlDiagnosticRun?.begin(.fallback)
+            fallback?.stage(.describingDevice)
             refuse(wanted, because: error.message)
-            try attach(attempt: controlDiagnosticRun?.begin(.fallback))
+            try attach(attempt: fallback, watchDefaultInput: watchDefaultInput)
         }
     }
 
     /// Новый AVAudioEngine на микрофоне звонилки или текущем default input: на старте записи и когда переключить
     /// прежний движок не вышло (switchInPlace).
-    private func attach(attempt: MicDiagnosticAttempt?) throws(EarmarkError) {
+    private func attach(attempt: MicDiagnosticAttempt?, watchDefaultInput: Bool = false) throws(EarmarkError)
+    {
         defer { controlDiagnosticRun?.reportResult(attempt) }
         guard let writer else { return }
-        attempt?.stage(.opening)
+        attempt?.stage(.selectingRoute)
         let fallback = AudioProcessList.defaultInputDevice()
+        attempt?.stage(.opening)
         let engine = AVAudioEngine()
+        attempt?.stage(.openingInput)
         let input = engine.inputNode
         attempt?.stage(.binding)
         boundWanted = false
@@ -246,6 +255,7 @@ final class MicRecorder: @unchecked Sendable {
                 attempt?.bindingSucceeded(true)
             } catch {
                 attempt?.bindingSucceeded(false)
+                attempt?.stage(.describingDevice)
                 refuse(wanted, because: error.localizedDescription)
             }
         } else if let fallback {
@@ -257,8 +267,6 @@ final class MicRecorder: @unchecked Sendable {
             }
         }
         let device = wanted ?? fallback
-        attempt?.stage(.readingFormat)
-        attempt?.route(expected: device, actual: input.auAudioUnit.deviceID)
         guard let format = Self.deviceFormat(of: input, attempt: attempt), format.sampleRate > 0 else {
             attempt?.stage(.noInput)
             throw .unavailable("no input device")
@@ -272,21 +280,23 @@ final class MicRecorder: @unchecked Sendable {
             guard let self else { return }
             self.control.async { self.scheduleRestart(reason: "AVAudioEngineConfigurationChange") }
         }
-        attempt?.stage(.starting)
+        attempt?.stage(.preparing)
         engine.prepare()
+        attempt?.stage(.starting)
         do {
             try engine.start()
         } catch {
-            attempt?.stage(.startFailed, errorCode: (error as NSError).code)
+            attempt?.stage(.removingTap)
             NotificationCenter.default.removeObserver(observer)
             input.removeTap(onBus: 0)
+            attempt?.stage(.startFailed, errorCode: (error as NSError).code)
             throw .operationFailed("the microphone did not start: \(error.localizedDescription)")
         }
         configObserver = observer
         self.engine = engine
         self.device = device
         inputFormat = format
-        attempt?.stage(.started)
+        attempt?.stage(.describingDevice)
         let name = device.map(Self.describe) ?? "none"
         let source = wanted == nil ? "default" : "call app"
         Self.log.info(
@@ -294,6 +304,11 @@ final class MicRecorder: @unchecked Sendable {
             mic: device \(name, privacy: .public) (\(source, privacy: .public)), \
             \(format.sampleRate, privacy: .public) Hz × \(format.channelCount, privacy: .public)
             """)
+        if watchDefaultInput {
+            attempt?.stage(.listening)
+            listenForDefaultInput()
+        }
+        attempt?.stage(.started)
     }
 
     /// Формат, который отдаёт устройство. outputFormat узла после setDeviceID остаётся от прежнего устройства
@@ -304,6 +319,7 @@ final class MicRecorder: @unchecked Sendable {
     private static func deviceFormat(of input: AVAudioInputNode, attempt: MicDiagnosticAttempt? = nil)
         -> AVAudioFormat?
     {
+        attempt?.stage(.readingFormat)
         let hardware = input.inputFormat(forBus: 0)
         attempt?.inputFormat(hardware)
         guard hardware.channelCount > 0 else { return nil }
@@ -332,6 +348,7 @@ final class MicRecorder: @unchecked Sendable {
             generation: generation, format: format, writer: target, converts: converter != nil)
         let tap = TapContext(
             generation: generation, writer: writer, converter: converter, target: target, diagnostic: attempt)
+        controlDiagnosticRun?.activateTap(attempt)
         input.installTap(onBus: 0, bufferSize: 4_096, format: format) { [weak self] buffer, when in
             guard let self else { return }
             let now = AudioGetCurrentHostTime()
@@ -346,14 +363,14 @@ final class MicRecorder: @unchecked Sendable {
     /// Движок сам встал на смене конфигурации, а устройство и формат прежние: запускаем его же. Новый движок на
     /// только что выбранном устройстве ловил ту же смену и тоже вставал (замер 10.10.2026: лишний рестарт на
     /// каждый переезд, под нагрузкой — шторм рестартов). false — не завёлся, нужна пересборка.
-    private func restartInPlace(_ engine: AVAudioEngine) -> Bool {
+    private func restartInPlace(_ engine: AVAudioEngine, probe: MicDiagnosticAttempt?) -> Bool {
         guard let writer, let inputFormat else { return false }
         let attempt = controlDiagnosticRun?.begin(.restart)
         defer { controlDiagnosticRun?.reportResult(attempt) }
-        attempt?.stage(.opening)
+        attempt?.reuseProbe(probe)
+        attempt?.stage(.openingInput)
         let input = engine.inputNode
-        attempt?.route(expected: device, actual: input.auAudioUnit.deviceID)
-        attempt?.inputFormat(input.inputFormat(forBus: 0))
+        attempt?.stage(.removingTap)
         input.removeTap(onBus: 0)
         do throws(EarmarkError) {
             try installTap(on: input, format: inputFormat, writer: writer, attempt: attempt)
@@ -376,13 +393,15 @@ final class MicRecorder: @unchecked Sendable {
     /// Тот же движок на `target`: AUHAL переходит с устройства на устройство. Новый движок сначала собирает
     /// агрегат на default-устройствах (attach), и 01.12.2026 такая сборка посреди смены устройств простояла
     /// 2 ч 15 мин. false — не вышло, нужна пересборка.
-    private func switchInPlace(_ engine: AVAudioEngine, to target: AudioObjectID) -> Bool {
+    private func switchInPlace(
+        _ engine: AVAudioEngine, to target: AudioObjectID, attempt: MicDiagnosticAttempt?
+    ) -> Bool {
         guard let writer else { return false }
-        let attempt = controlDiagnosticRun?.begin(.move)
-        defer { controlDiagnosticRun?.reportResult(attempt) }
-        attempt?.stage(.opening)
+        attempt?.stage(.stoppingEngine)
         engine.stop()
+        attempt?.stage(.openingInput)
         let input = engine.inputNode
+        attempt?.stage(.removingTap)
         input.removeTap(onBus: 0)
         attempt?.stage(.binding)
         do {
@@ -391,11 +410,8 @@ final class MicRecorder: @unchecked Sendable {
         } catch {
             attempt?.bindingSucceeded(false)
             attempt?.stage(.bindingFailed, errorCode: (error as NSError).code)
-            attempt?.route(expected: target, actual: input.auAudioUnit.deviceID)
             return false
         }
-        attempt?.stage(.readingFormat)
-        attempt?.route(expected: target, actual: input.auAudioUnit.deviceID)
         guard let format = Self.deviceFormat(of: input, attempt: attempt), format.sampleRate > 0 else {
             attempt?.stage(.noInput)
             return false
@@ -414,7 +430,6 @@ final class MicRecorder: @unchecked Sendable {
         }
         device = target
         inputFormat = format
-        attempt?.stage(.started)
         return true
     }
 
@@ -434,11 +449,15 @@ final class MicRecorder: @unchecked Sendable {
         "\(AudioProcessList.deviceName(device) ?? "?") (\(device))"
     }
 
-    private func detach() {
+    private func detach(attempt: MicDiagnosticAttempt?) {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = nil
+        attempt?.stage(.stoppingEngine)
         engine?.stop()
-        engine?.inputNode.removeTap(onBus: 0)
+        attempt?.stage(.openingInput)
+        let input = engine?.inputNode
+        attempt?.stage(.removingTap)
+        input?.removeTap(onBus: 0)
         engine = nil
     }
 
@@ -452,34 +471,61 @@ final class MicRecorder: @unchecked Sendable {
 
     private func restart(reason: String, isRetry: Bool = false) {
         guard writer != nil else { return }
+        let probe = controlDiagnosticRun?.begin(.check)
         // Уведомление ещё не значит, что движок умер: при старте системного tap оно приходит, а микрофон
         // пишет дальше (замер S1). Рестарт тогда дал бы лишь дыру в начале каждой записи. Сверяем с микрофоном
         // звонилки, а не с одним default: смена default при записи с микрофона звонилки дала бы холостой
         // рестарт.
+        probe?.stage(.checkingEngine)
         let running = engine?.isRunning == true
+        probe?.stage(.selectingRoute)
         let sameDevice = device == wanted ?? AudioProcessList.defaultInputDevice()
-        let sameFormat = engine.flatMap { Self.deviceFormat(of: $0.inputNode) } == inputFormat
+        probe?.stage(.openingInput)
+        let sameFormat = engine.flatMap { Self.deviceFormat(of: $0.inputNode, attempt: probe) } == inputFormat
         let tapAlive = isTapAlive
         if running, sameDevice, sameFormat, tapAlive {
+            probe?.stage(.unchanged)
+            controlDiagnosticRun?.reportResult(probe)
             Self.log.info("mic: \(reason, privacy: .public), the engine keeps delivering, no restart")
             return
         }
         // Привязку сверяем по самому движку: пропавшее устройство AUHAL мог подменить default.
-        if let engine, !running, sameDevice, engine.inputNode.auAudioUnit.deviceID == device, sameFormat,
-            restartInPlace(engine)
-        {
-            Self.log.info("mic: \(reason, privacy: .public), the engine stopped, started it again in place")
-            return
+        if let engine, !running, sameDevice {
+            probe?.stage(.openingInput)
+            let input = engine.inputNode
+            probe?.stage(.checkingDevice)
+            let actual = input.auAudioUnit.deviceID
+            probe?.route(expected: device, actual: actual)
+            probe?.stage(.checked)
+            controlDiagnosticRun?.reportResult(probe)
+            if actual == device, sameFormat, restartInPlace(engine, probe: probe) {
+                Self.log.info(
+                    "mic: \(reason, privacy: .public), the engine stopped, started it again in place")
+                return
+            }
+        } else {
+            probe?.stage(.checked)
+            controlDiagnosticRun?.reportResult(probe)
         }
-        if let engine, let target = wanted ?? AudioProcessList.defaultInputDevice(),
-            switchInPlace(engine, to: target)
-        {
-            Self.log.info(
-                """
-                mic: \(reason, privacy: .public), the engine moved to \(Self.describe(target), privacy: .public) \
-                in place, \(self.inputFormat?.sampleRate ?? 0, privacy: .public) Hz
-                """)
-            return
+        if let engine {
+            let move = controlDiagnosticRun?.begin(.move)
+            move?.stage(.selectingRoute)
+            if let target = wanted ?? AudioProcessList.defaultInputDevice() {
+                if switchInPlace(engine, to: target, attempt: move) {
+                    move?.stage(.describingDevice)
+                    Self.log.info(
+                        """
+                        mic: \(reason, privacy: .public), the engine moved to \(Self.describe(target), privacy: .public) \
+                        in place, \(self.inputFormat?.sampleRate ?? 0, privacy: .public) Hz
+                        """)
+                    move?.stage(.started)
+                    controlDiagnosticRun?.reportResult(move)
+                    return
+                }
+            } else {
+                move?.stage(.noInput)
+            }
+            controlDiagnosticRun?.reportResult(move)
         }
         Self.log.warning(
             """
@@ -487,11 +533,11 @@ final class MicRecorder: @unchecked Sendable {
             same device \(sameDevice, privacy: .public), same format \(sameFormat, privacy: .public), \
             tap alive \(tapAlive, privacy: .public)
             """)
-        detach()
+        let attempt = controlDiagnosticRun?.begin(isRetry ? .retry : .rebuild)
+        detach(attempt: attempt)
         do throws(EarmarkError) {
             // Сразу после уведомления устройство часто ещё поднимается (BT-гарнитура сменила профиль):
             // первая неудача — повод для ретрая на том же микрофоне, а не отказ от него до конца записи.
-            let attempt = controlDiagnosticRun?.begin(isRetry ? .retry : .rebuild)
             if isRetry { try attachWithFallback(attempt: attempt) } else { try attach(attempt: attempt) }
         } catch {
             // Устройство могло ещё не появиться (AirPods на полпути) — пробуем снова; дыру закроет первый
@@ -538,7 +584,16 @@ final class MicRecorder: @unchecked Sendable {
 
     // MARK: - Запись (writeQueue)
 
-    private func write(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?, tap: TapContext) {
+    func startAcceptingBuffers() {
+        writeQueue.sync {
+            accepting = true
+            windowSum = 0
+            windowFrames = 0
+            reportedWriteError = false
+        }
+    }
+
+    func write(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?, tap: TapContext) {
         tap.diagnostic?.output.observe(buffer, hostTime: hostTime ?? AudioGetCurrentHostTime())
         guard accepting else {
             tap.diagnostic?.rejected(buffer.frameLength)
@@ -558,7 +613,12 @@ final class MicRecorder: @unchecked Sendable {
                         Self.log.info("mic: gap after restart, \(gap, privacy: .public) frames of silence")
                         let before = writer.framesWritten
                         defer { tap.diagnostic?.padded(writer.framesWritten - before) }
-                        try writer.writeSilence(frames: AVAudioFrameCount(clamping: gap))
+                        do {
+                            try writer.writeSilence(frames: AVAudioFrameCount(clamping: gap))
+                        } catch {
+                            tap.diagnostic?.failedPadding()
+                            throw error
+                        }
                     }
                 }
                 writtenGeneration = tap.generation
@@ -628,7 +688,10 @@ final class TapContext: @unchecked Sendable {
         self.converter = converter
         self.target = target
         self.diagnostic = diagnostic
+        diagnostic?.tapOpened()
     }
+
+    deinit { diagnostic?.tapClosed() }
 
     /// Буфер в формате writer'а, принадлежащий нам: тап может переиспользовать свою память.
     func own(_ buffer: AVAudioPCMBuffer, hostTime: UInt64) -> AVAudioPCMBuffer? {

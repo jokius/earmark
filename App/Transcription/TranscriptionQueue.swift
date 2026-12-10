@@ -250,13 +250,12 @@ final class TranscriptionQueue {
         let process = Process()
         process.executableURL = worker
         process.arguments = ["transcribe", request.id, "--now"] + (request.force ? ["--force"] : [])
-        if !needsLocalModel {
-            // CLI перечитывает конфиг в своём процессе. Смена режима после launch не должна
-            // запустить локальный whisper, пока запись защищена только от локального воркера.
-            var environment = ProcessInfo.processInfo.environment
-            environment[EarmarkPaths.remoteOnlyWorkerVariable] = "1"
-            process.environment = environment
-        }
+        var environment = ProcessInfo.processInfo.environment
+        environment[EarmarkPaths.queueWorkerVariable] = "1"
+        // CLI перечитывает конфиг в своём процессе. Смена режима после launch не должна
+        // запустить локальный whisper, пока запись защищена только от локального воркера.
+        environment[EarmarkPaths.remoteOnlyWorkerVariable] = needsLocalModel ? nil : "1"
+        process.environment = environment
         // .utility, а не .background: на .background загрузка модели и VAD медленнее вчетверо
         // (замер, §8.4). Выставляется строго до run(): после запуска свойство только для чтения.
         process.qualityOfService = .utility

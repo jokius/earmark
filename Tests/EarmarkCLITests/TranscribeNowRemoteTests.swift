@@ -125,6 +125,37 @@ struct TranscribeNowRemoteTests {
         #expect(try fixture.meta.transcription.attempts == 0)
     }
 
+    @Test("воркер, запущенный в локальном режиме, применяет ожидание очереди после включения сервера")
+    func localQueueWorkerUsesQueueWaitAfterModeChange() async throws {
+        let fixture = try RecordingFixture(left: tone, right: tone)
+        let server = try FakeJobServer()
+        defer { server.stop() }
+        let lengths = [32_000, 32_000]
+        let ready = FakeJob(state: "done", progress: 100, lengths: lengths, languages: "ru")
+        server.seed("20261002-1400-a1b2", ready)
+        // Сервер сначала подтверждает запущенную задачу, затем возвращает её в receiving.
+        var job = RemoteJob(
+            state: .running, progress: 0, lengths: lengths, languages: "ru", source: .m4a, error: nil)
+        let running = try Output.render(JSONValue(encoding: job), pretty: false)
+        job.state = .receiving
+        let receiving = try Output.render(JSONValue(encoding: job), pretty: false)
+        server.script(.job, .status(200, running), .status(200, receiving))
+        let home = try Home(token: .valid)
+        try home.configure(fixture, url: server.baseURL.absoluteString)
+
+        let error = try await withEnvironment([
+            EarmarkPaths.queueWorkerVariable: "1", EarmarkPaths.remoteOnlyWorkerVariable: "0",
+        ]) {
+            try await transcribe(home)
+        }
+
+        #expect(error?.code == "remote_pending")
+        #expect(server.calls == ["health", "get", "get"])
+        let meta = try fixture.meta
+        #expect(meta.status == .recorded && meta.transcription.attempts == 0)
+        #expect(meta.transcriptPublication == nil)
+    }
+
     @Test("токен в EARMARK_HOME, models/ пуст, VAD нет — расшифровано сервером: локальная модель не нужна")
     func remoteWithoutLocalModel() async throws {
         let fixture = try RecordingFixture(left: tone, right: tone)

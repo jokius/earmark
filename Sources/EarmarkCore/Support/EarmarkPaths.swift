@@ -8,6 +8,8 @@ import Foundation
 /// RecordingStore(root:) и т.п.
 public enum EarmarkPaths {
     public static let bundleID = "com.konayre.earmark"
+    /// A worker launched by the app queue waits for the server result regardless of the launch mode.
+    public static let queueWorkerVariable = "EARMARK_TRANSCRIPTION_QUEUE_WORKER"
     /// App marks remote workers so a concurrent config change cannot start local Whisper in them.
     public static let remoteOnlyWorkerVariable = "EARMARK_REMOTE_ONLY_WORKER"
 

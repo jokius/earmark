@@ -34,13 +34,15 @@ enum TranscribeNowCommand {
         let store: RecordingStore
         let folder: RecordingFolder
         let transcriber: Transcriber
-        let remoteOnly = ProcessInfo.processInfo.environment[EarmarkPaths.remoteOnlyWorkerVariable] == "1"
+        let environment = ProcessInfo.processInfo.environment
+        let queueWorker = environment[EarmarkPaths.queueWorkerVariable] == "1"
+        let remoteOnly = environment[EarmarkPaths.remoteOnlyWorkerVariable] == "1"
         switch (parsed.flag("local"), remote) {
         case (false, .success(let client)?):
             // Модель и VAD здесь не нужны: их на этом маке может и не быть.
             (store, folder) = try find(id: id, config: config)
             transcriber = Transcriber(
-                store: store, config: config, server: client, wait: remoteOnly ? .appWorker : .standard)
+                store: store, config: config, server: client, wait: queueWorker ? .appWorker : .standard)
         case (false, .failure(let error)?):
             // Не настроен — ждём, пока настроят, а не расшифровываем здесь. Задача не захвачена.
             throw .unavailable(RemoteTranscription.waitingPrefix + error.message)

@@ -49,7 +49,7 @@ let package = Package(
         .target(
             name: "EarmarkCapture", dependencies: ["EarmarkCore", "EarmarkAudio"], path: "App/Capture",
             exclude: ["CallActivityMonitor.swift", "RecordingSession.swift", "SystemAudioRecorder.swift"],
-            sources: ["MicRecorder.swift", "AudioProcessList.swift"]),
+            sources: ["MicRecorder.swift", "MicDiagnostics.swift", "AudioProcessList.swift"]),
         .testTarget(name: "EarmarkCaptureTests", dependencies: ["EarmarkCapture", "EarmarkAudio"]),
     ],
     swiftLanguageModes: [.v6]

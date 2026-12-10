@@ -241,17 +241,15 @@ Settings window stay on the Mac; whisper runs only on the server.
   `earmark transcribe <id> --local`. The local model is not needed in this mode; `earmark doctor`
   lists it for information only.
 - **Audio goes to the server while you record.** Every 2 seconds the Mac sends the new audio of both
-  channels, and when a calendar recording stops, the job is queued on the server at once, so you can
-  close the laptop right after the call. A manual recording goes to the server's queue later, when
-  the Mac's own queue reaches it (after the project question, if one is asked). If the stream breaks
-  off early (server unreachable, another network), the recording is not affected: after the stop
-  the Mac uploads its audio from the recording itself. A stream cut in the last second (the app quit
-  mid-recording) may be used as is, without that last second.
+  channels. Once a recording is ready, the Mac queue submits it in start-time order, including
+  while another call is recording. A manual recording joins this order after the project question,
+  if one is asked. If a stream breaks early, the Mac uploads the audio from the finished recording.
+  A stream cut in the last second may be used as is.
 - **The server finishes on its own.** The Mac uploads both channels as a job (unless the stream
   already has) and submits it, then waits up to 30 seconds for the result; a longer job is picked up
   on a later try, which only asks the server and does not decode the recording again. If the Mac
-  sleeps or leaves right after the call, the server still transcribes it, and the Mac fetches the
-  text when it is back. A failure on the server counts as a failed attempt, like a crash of local
+  sleeps or leaves after submission, the server still transcribes it, and the Mac fetches the text
+  when it is back. A failure on the server counts as a failed attempt, like a crash of local
   whisper: the next try submits the job again, and that try counts too, even if the server goes down
   before it finishes. After 3 failed attempts the recording is `transcription_failed`;
   `earmark transcribe <id> --force` starts over.

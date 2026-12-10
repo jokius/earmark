@@ -515,21 +515,16 @@ final class AppModel {
         Task { await stream.start() }
     }
 
-    /// Стоп, CAF закрыты: стрим досылает хвост в фоне. Авто-запись он сразу ставит в очередь сервера —
-    /// мак можно закрыть после созвона; ручную (ждёт ответа о проекте) и отбрасываемую — нет, ручную
-    /// поставит воркер.
+    /// Стоп, CAF закрыты: стрим досылает хвост в фоне. После этого задание отправит общая очередь.
     private func finishStream(_ manifest: RecordingManifest, endedAt: Date) {
         guard let stream = streams[manifest.id] else { return }
         let discard = StopRules.shouldDiscard(
             trigger: manifest.trigger, duration: endedAt.timeIntervalSince(manifest.startedAt),
             config: config.stop)
-        let languages =
-            manifest.trigger == .calendar && !discard
-            ? config.transcriptionLanguage(forCalendar: manifest.calendar?.id) : nil
         Task { [weak self] in
             // Отбрасываемую не досылаем: onDiscarded удаляет задачу, а летящая досылка создала бы её снова.
             if discard { await stream.cancel() }
-            let sent = await stream.finish(languages: languages)
+            let sent = await stream.finish()
             let failure = await stream.failure
             guard let self else { return }
             streams[manifest.id] = nil

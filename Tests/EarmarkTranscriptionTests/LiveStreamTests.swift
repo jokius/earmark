@@ -150,7 +150,7 @@ private func expectContiguous(
 @Suite("LiveStream: звук на сервер во время записи")
 struct LiveStreamTests {
     @Test(
-        "звук обоих каналов уходит во время записи: source=stream, offset подряд, сумма и значения = ChannelExtractor; submit с языками и длинами сервера"
+        "звук обоих каналов уходит во время записи и после досылки ждёт в receiving; сэмплы совпадают с ChannelExtractor"
     )
     func streamsDuringRecording() async throws {
         let tracks = try Tracks()
@@ -164,7 +164,7 @@ struct LiveStreamTests {
         try await tracks.grow(ticks: 5)
         try tracks.close()
         // finish сразу после стопа, посреди тиков: порции не должны наложиться.
-        let ok = await stream.finish(languages: "ru,en")
+        let ok = await stream.finish()
 
         let failure = await stream.failure
         #expect(ok, "\(String(describing: failure))")
@@ -176,10 +176,8 @@ struct LiveStreamTests {
             try expectContiguous(server, channel: channel)
             expectSameAudio(job.samples[channel], reference[channel], channel: channel)
         }
-        #expect(server.submits.map(\.languages) == ["ru,en"])
-        #expect(server.submits.map(\.lengths) == [job.lengths])
-        #expect(server.calls.last == "submit", "\(server.calls)")
-        #expect(job.state == "queued")
+        #expect(server.submits.isEmpty)
+        #expect(job.state == "receiving")
     }
 
     @Test("повторный finish — false и ни одного запроса")
@@ -191,10 +189,10 @@ struct LiveStreamTests {
         await stream.start()
         try #require(try await tracks.grow { bothChannelsUploaded(server) }, "\(server.calls)")
         try tracks.close()
-        try #require(await stream.finish(languages: "ru"))
+        try #require(await stream.finish())
         let calls = server.calls
 
-        let again = await stream.finish(languages: "ru")
+        let again = await stream.finish()
 
         #expect(!again)
         try await Task.sleep(for: .milliseconds(100))
@@ -214,7 +212,7 @@ struct LiveStreamTests {
         try #require(try await tracks.grow { bothChannelsUploaded(server) }, "\(server.calls)")
         try await tracks.grow(ticks: 10)
         try tracks.close()
-        #expect(await stream.finish(languages: "ru"))
+        #expect(await stream.finish())
 
         let calls = server.calls
         #expect(calls.first == "health", "\(calls)")
@@ -255,35 +253,10 @@ struct LiveStreamTests {
         let empty = server.requests.filter { $0.method == "PUT" && $0.body.isEmpty }
         #expect(empty.isEmpty, "пустые PUT: \(empty.map(FakeJobServer.describe))")
         try tracks.close()
-        #expect(await stream.finish(languages: nil))
+        #expect(await stream.finish())
     }
 
-    @Test("finish(languages: nil) — весь звук на сервере, true, но без submit: задача ждёт в receiving")
-    func withoutLanguagesNoSubmit() async throws {
-        let tracks = try Tracks()
-        let server = try FakeJobServer()
-        defer { server.stop() }
-        let stream = live(tracks, server)
-
-        await stream.start()
-        try #require(try await tracks.grow { bothChannelsUploaded(server) }, "\(server.calls)")
-        try tracks.close()
-        let ok = await stream.finish(languages: nil)
-
-        let failure = await stream.failure
-        #expect(ok, "\(String(describing: failure))")
-        #expect(!server.calls.contains("submit"), "\(server.calls)")
-        let job = try #require(server.job(id))
-        #expect(job.state == "receiving")
-        #expect(job.source == "stream")
-        let reference = try tracks.reference()
-        for channel in 0...1 {
-            try expectContiguous(server, channel: channel)
-            expectSameAudio(job.samples[channel], reference[channel], channel: channel)
-        }
-    }
-
-    @Test("пустой канал всё равно получает PUT: пустое тело с offset 0, submit с длиной 0")
+    @Test("пустой канал всё равно получает PUT: пустое тело с offset 0, длина 0")
     func emptyChannelGetsEmptyPut() async throws {
         let tracks = try Tracks(systemEmpty: true)
         let server = try FakeJobServer()
@@ -293,7 +266,7 @@ struct LiveStreamTests {
         await stream.start()
         try #require(try await tracks.grow { !server.uploads(channel: 0).isEmpty }, "\(server.calls)")
         try tracks.close()
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         let failure = await stream.failure
         #expect(ok, "\(String(describing: failure))")
@@ -304,7 +277,6 @@ struct LiveStreamTests {
         let job = try #require(server.job(id))
         #expect(job.lengths[1] == 0)
         #expect(job.lengths[0] > 0)
-        #expect(server.submits.map(\.lengths) == [job.lengths])
     }
 
     @Test(
@@ -324,7 +296,7 @@ struct LiveStreamTests {
         let forgedSeen = try await tracks.grow { server.calls.dropFirst(switched).contains("health") }
         try await tracks.grow(ticks: 10)
         try tracks.close()
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         #expect(!ok)
         #expect(await stream.failure != nil)
@@ -370,7 +342,7 @@ struct LiveStreamTests {
         try await tracks.grow(ticks: 10)
         try tracks.close()
         let calls = server.calls
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         #expect(!ok)
         #expect(await stream.failure != nil)
@@ -384,15 +356,8 @@ struct LiveStreamTests {
             "finish после ошибки слал запросы: \(Array(server.calls.dropFirst(calls.count)))")
     }
 
-    /// Чем сервер отвечает, когда запись уже остановлена и finish досылает хвост.
-    enum FinishFailure: String, CaseIterable {
-        case submitConflict, submitDown, lastUploadFails
-    }
-
-    @Test(
-        "ошибка во время finish (409 или 5xx на submit, сбой досылки) — false",
-        arguments: FinishFailure.allCases)
-    func finishFails(_ failure: FinishFailure) async throws {
+    @Test("сбой досылки хвоста во время finish — false")
+    func finishFails() async throws {
         let tracks = try Tracks()
         let server = try FakeJobServer()
         defer { server.stop() }
@@ -400,24 +365,16 @@ struct LiveStreamTests {
 
         await stream.start()
         try #require(try await tracks.grow { bothChannelsUploaded(server) }, "\(server.calls)")
-        switch failure {
-        case .submitConflict: server.script(.submit, .conflictAsIs)
-        case .submitDown: server.script(.submit, .status(503, #"{"error":"down"}"#))
-        case .lastUploadFails:
-            // Запись стоит, тики больше ничего не шлют; хвост после close уйдёт уже с ошибкой.
-            try #require(try await quiet(server, ticks: 2), "стрим не затих: \(server.calls)")
-            let reply = FakeJobServer.Scripted.status(500, #"{"error":"boom"}"#)
-            server.script(.upload, reply, reply, reply)
-        }
+        // Запись стоит, тики больше ничего не шлют; хвост после close уйдёт уже с ошибкой.
+        try #require(try await quiet(server, ticks: 2), "стрим не затих: \(server.calls)")
+        let reply = FakeJobServer.Scripted.status(500, #"{"error":"boom"}"#)
+        server.script(.upload, reply, reply, reply)
         try tracks.close()
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         #expect(!ok, "\(server.calls)")
         #expect(await stream.failure != nil)
-        if failure == .lastUploadFails {
-            #expect(!server.scriptedAt.isEmpty, "досылки не было: \(server.calls)")
-            #expect(!server.calls.contains("submit"), "\(server.calls)")
-        }
+        #expect(!server.scriptedAt.isEmpty, "досылки не было: \(server.calls)")
     }
 
     @Test("сервер недоступен с самого начала — finish быстро false, failure задан")
@@ -432,7 +389,7 @@ struct LiveStreamTests {
         try await tracks.grow(ticks: 10)
         try tracks.close()
         let start = Date()
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         #expect(!ok)
         #expect(seconds(since: start) < 1)
@@ -451,7 +408,7 @@ struct LiveStreamTests {
         await stream.start()
         try await tracks.grow(ticks: 10)
         try tracks.close()
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         #expect(!ok)
         #expect(await stream.failure != nil)
@@ -460,10 +417,10 @@ struct LiveStreamTests {
 
     /// Какой запрос висит, когда запись уже остановлена.
     enum Hang: String, CaseIterable {
-        case upload, health, submit
+        case upload, health
     }
 
-    @Test("сервер завис — finish false не позже deadline + 1 с, submit не прошёл", arguments: Hang.allCases)
+    @Test("сервер завис — finish false не позже deadline + 1 с", arguments: Hang.allCases)
     func deadline(_ hang: Hang) async throws {
         let tracks = try Tracks()
         let server = try FakeJobServer()
@@ -479,20 +436,14 @@ struct LiveStreamTests {
         case .health:
             server.script(.health, .hang)
             try #require(try await tracks.grow { !server.scriptedAt.isEmpty }, "\(server.calls)")
-        case .submit: server.script(.submit, .hang)
         }
         try tracks.close()
         let start = Date()
-        let ok = await stream.finish(languages: "ru", deadline: .milliseconds(600))
+        let ok = await stream.finish(deadline: .milliseconds(600))
         let elapsed = seconds(since: start)
 
         #expect(!ok)
         #expect(elapsed <= 1.6, "finish вернулся через \(elapsed) с при deadline 0,6 с")
-        if hang == .submit {
-            #expect(server.calls.last == "submit", "\(server.calls)")
-        } else {
-            #expect(!server.calls.contains("submit"), "\(server.calls)")
-        }
     }
 
     @Test("cancel посреди записи — новых запросов нет (летящий может завершиться), finish false без запросов")
@@ -520,7 +471,7 @@ struct LiveStreamTests {
         )
         try tracks.close()
 
-        let ok = await stream.finish(languages: "ru")
+        let ok = await stream.finish()
 
         #expect(!ok)
         try await Task.sleep(for: .milliseconds(100))
@@ -544,7 +495,7 @@ struct LiveStreamTests {
         try await tracks.grow(ticks: 5)
         try tracks.close()
         let finishing = Date()
-        let ok = await stream.finish(languages: "ru", deadline: .seconds(1))
+        let ok = await stream.finish(deadline: .seconds(1))
 
         #expect(!ok)
         #expect(seconds(since: finishing) <= 2)

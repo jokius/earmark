@@ -209,19 +209,23 @@ public struct RecordingStore: Sendable {
         try list().filter { folder in folder.manifest.map { !isAlive($0.pid) } ?? false }
     }
 
-    /// status == .recorded или (status == .transcribing и lock свободен); старые первыми.
+    /// status == .recorded или (status == .transcribing и lock свободен); по started_at и id.
     ///
     /// `transcribing` при свободном lock'е — протухшая задача: ядро снимает flock со смертью воркера,
     /// поэтому pid не нужен. Проверяем захватом и сразу отпускаем.
     public func pendingTranscription() throws -> [RecordingFolder] {
-        let pending = try list().filter { folder in
-            switch folder.status {
-            case .recorded: true
-            case .transcribing: Self.transcribeLockIsFree(in: folder.url)
-            default: false
-            }
+        let pending = try list().compactMap { folder -> (folder: RecordingFolder, meta: RecordingMeta)? in
+            guard let meta = folder.meta, !folder.isRecording,
+                meta.status == .recorded
+                    || meta.status == .transcribing && Self.transcribeLockIsFree(in: folder.url)
+            else { return nil }
+            return (folder, meta)
         }
-        return Array(pending.reversed())
+        return pending.sorted {
+            ($0.meta.startedAt, $0.meta.id, $0.folder.url.path) < (
+                $1.meta.startedAt, $1.meta.id, $1.folder.url.path
+            )
+        }.map(\.folder)
     }
 
     private static func subdirectories(of url: URL) throws -> [URL] {

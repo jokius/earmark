@@ -111,8 +111,8 @@ struct RemoteAttempt: Sendable {
             existing.map { job in
                 job.lengths.count == 2 && job.lengths.allSatisfy { abs($0 - length) <= Self.lengthTolerance }
             } ?? false
-        // Весь звук уже дослал стрим записи, а submit не делал (ручная ждала ответа о проекте, авто не
-        // успела): ставим его как есть, ничего не загружая. Обычная попытка, не повтор упавшей.
+        // Весь звук уже дослал стрим записи: ставим его как есть, ничего не загружая.
+        // Обычная попытка, не повтор упавшей.
         if let job = existing, fits, job.state == .receiving, job.source == .stream {
             return (try await submit(lengths: job.lengths, audio: audio, samples: nil, reupload: true), nil)
         }

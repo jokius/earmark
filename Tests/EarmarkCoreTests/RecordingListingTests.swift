@@ -149,6 +149,22 @@ struct RecordingListingTests {
         worker.release()
     }
 
+    @Test("при одинаковом started_at очередь сортируется по id независимо от папки")
+    func pendingTieUsesID() throws {
+        let fixture = try Fixture()
+        let store = fixture.store
+        let first = try fixture.folder("Work/Z")
+        let second = try fixture.folder("Manual/A")
+        try store.writeMeta(fixture.meta("a", .recorded, fixture.t1), in: first)
+        try store.writeMeta(fixture.meta("z", .recorded, fixture.t1), in: second)
+
+        #expect(try store.pendingTranscription().map(\.id) == ["a", "z"])
+
+        try FileManager.default.moveItem(
+            at: first, to: second.deletingLastPathComponent().appending(path: "0"))
+        #expect(try store.pendingTranscription().map(\.id) == ["a", "z"])
+    }
+
     @Test("календарь с точкой в одной графеме с меткой: папка не скрыта, list и find находят запись")
     func dottedCalendarIsListed() throws {
         let fixture = try Fixture()

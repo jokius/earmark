@@ -21,13 +21,10 @@ public actor LiveStream {
     /// Пауза между тиками отдельной задачей: finish будит цикл, не отменяя запросы самого worker.
     private var nap: Task<Void, Never>?
     private var finishing = false
-    private var languages: String?
     /// cancel, ошибка или конец finish: ни одного нового запроса.
     private var stopped = false
     /// Сэмплов канала, принятых сервером: offset следующей порции.
     private var sent = [0, 0]
-    /// Длины задачи из последнего ответа на PUT — для submit.
-    private var lengths: [Int] = []
 
     private static let log = Logger(subsystem: EarmarkPaths.bundleID, category: "stream")
 
@@ -46,12 +43,10 @@ public actor LiveStream {
         worker = Task { await run() }
     }
 
-    /// После закрытия CAF: дослать хвост и, если `languages` не nil, поставить задачу в очередь сервера.
-    /// true — сервер получил весь звук (и submit прошёл, если просили).
-    public func finish(languages: String?, deadline: Duration = .seconds(30)) async -> Bool {
+    /// После закрытия CAF дослать хвост. true — оба канала доступны воркеру очереди на сервере.
+    public func finish(deadline: Duration = .seconds(30)) async -> Bool {
         guard !finishing, !stopped else { return false }
         finishing = true
-        self.languages = languages
         start()
         nap?.cancel()
         guard let worker else { return false }
@@ -70,7 +65,7 @@ public actor LiveStream {
         nap?.cancel()
     }
 
-    /// Тики, пока жив; после finish — последний тик с хвостом и submit.
+    /// Тики, пока жив; после finish — последний тик с хвостом.
     private func run() async -> Bool {
         let tails: [CAFTail]
         do {
@@ -96,8 +91,8 @@ public actor LiveStream {
     }
 
     /// proof, затем дописанное по каждому каналу по очереди (offset непрерывны). last — CAF закрыты:
-    /// дочитать до конца, пустому каналу — пустой PUT (задача на сервере с длинами обоих), затем submit,
-    /// если просили. false — стрим остановлен.
+    /// дочитать до конца, пустому каналу — пустой PUT (задача на сервере с длинами обоих).
+    /// false — стрим остановлен.
     private func tick(_ tails: [CAFTail], last: Bool) async -> Bool {
         do {
             try alive()
@@ -114,8 +109,8 @@ public actor LiveStream {
                         id, channel: channel, offset: sent[channel], samples: samples[start..<end],
                         source: .stream)
                     {
-                    case .success(let now):
-                        lengths = now
+                    case .success:
+                        break
                     case .failure(let conflict):
                         throw EarmarkError.operationFailed(
                             "upload of channel \(channel) at \(sent[channel]) conflicts with the server job: "
@@ -124,15 +119,6 @@ public actor LiveStream {
                     sent[channel] += end - start
                     start = end
                 } while start < samples.count
-            }
-            if last, let languages {
-                try alive()
-                if case .failure(let conflict) = try await server.submit(
-                    id, languages: languages, lengths: lengths)
-                {
-                    throw EarmarkError.operationFailed(
-                        "the server refused the job: \(conflict.state.rawValue), lengths \(conflict.lengths)")
-                }
             }
             return true
         } catch {

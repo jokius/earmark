@@ -135,7 +135,8 @@ public enum RecordingScheduler {
                 return UpcomingItem(
                     eventId: meeting.eventId, title: meeting.title,
                     calendar: CalendarRef(id: meeting.calendar.id, title: meeting.calendar.title),
-                    start: meeting.start, end: meeting.end, recordAt: meeting.start.addingTimeInterval(-lead))
+                    start: meeting.start, end: meeting.end, recordAt: meeting.start.addingTimeInterval(-lead),
+                    seriesKey: meeting.eventRef.seriesKey)
             }
     }
 

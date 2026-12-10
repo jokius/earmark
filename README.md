@@ -181,6 +181,37 @@ reads plain files and works without the app.
 Exit codes: 0 ok · 1 operation_failed · 2 not_found · 3 app_not_running · 4 permission_denied ·
 64 invalid_arguments · 65 bad_data · 69 unavailable · 75 busy.
 
+### Transcript subscriptions in Orca
+
+Create one local bot automation with `orca automations create --bot <bot> --name "Transcript review"
+--trigger hourly --disabled --runs-in chat --results-to chat --prompt <prompt>`. Copy its UUID from
+the response. The disabled automation runs only when called manually. Use `orca automations edit
+<automation-uuid> --prompt <prompt>` to insert the UUID into the prompt. It must first call
+`earmark subscriptions claim <automation-uuid>` or the `claim_ready_transcript` MCP tool. If the
+claim returns `null`, finish without a summary. Otherwise use the returned `recording_id` in the
+approved local transcript workflow and send the summary to the private Orca chat. Keep raw text
+out of tool output, prompts, logs and external channels.
+
+```sh
+earmark subscriptions add <automation-uuid> --series-from 20990101-0900-0001
+earmark subscriptions list <automation-uuid>
+earmark subscriptions remove <automation-uuid> <subscription-uuid>
+```
+
+Use one selector per rule. `--all` covers future transcripts, `--recording <id>` selects one
+recording, and `--series <series_key>` uses a key from `earmark upcoming` or the recording's
+`event.series_key`. `--series-from` resolves a key locally from a known occurrence. Only an exact
+recording selector can use `--include-ready` to include a transcript that is already readable.
+MCP also exposes `subscribe_transcripts`, `list_transcript_subscriptions` and `unsubscribe_transcripts`.
+
+The app wakes Orca after the successful local commit of either transcription mode and rescans on
+startup. `earmark subscriptions dispatch` runs one pass explicitly. A successful Orca call confirms
+acceptance. A lost response can cause a later wake, and the durable claim prevents a second summary
+for the same record. `earmark subscriptions claims <automation-uuid>` lists holds. Use
+`earmark subscriptions settle <automation-uuid> <claim-uuid> --published` after verifying the result
+or `--unpublished` after verifying the run ended without a result. An unresolved hold survives
+restart and stays unavailable for another claim.
+
 ## Configuration
 
 `~/Library/Application Support/earmark/config.json` is written by the app only. Change settings

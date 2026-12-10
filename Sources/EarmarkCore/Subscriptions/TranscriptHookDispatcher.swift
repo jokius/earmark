@@ -1,0 +1,138 @@
+import Foundation
+
+/// Единственный источник готовности для подписок и выдачи задания агенту.
+public struct TranscriptReadiness: Sendable {
+    public let recordings: RecordingStore
+
+    public init(recordings: RecordingStore) { self.recordings = recordings }
+
+    public func event(recordingId: String) throws -> TranscriptReadyEvent? {
+        guard let folder = try recordings.find(id: recordingId) else { return nil }
+        return try withReady(folder) { $0 }
+    }
+
+    public func claim(automationId: UUID, subscriptions: TranscriptSubscriptionStore) throws
+        -> TranscriptDeliveryClaim?
+    {
+        for delivery in try subscriptions.pendingDeliveries() where delivery.automationId == automationId {
+            guard let folder = try recordings.find(id: delivery.recordingId) else { continue }
+            if let claim = try withReady(
+                folder,
+                { _ in
+                    try subscriptions.claim(automationId: automationId, eventId: delivery.eventId)
+                })
+            {
+                return claim
+            }
+        }
+        return nil
+    }
+
+    /// Читаем под тем же lock, что публикация, склейка и перенос. Пустая расшифровка допустима.
+    private func withReady<Result>(
+        _ folder: RecordingFolder, _ body: (TranscriptReadyEvent) throws -> Result?
+    ) throws -> Result? {
+        guard folder.status == .transcribed,
+            let lock = try? FileLock.tryAcquire(at: folder.url.appending(path: RecordingFiles.transcribeLock))
+        else { return nil }
+        defer { lock.release() }
+        guard let meta = try? recordings.readMeta(in: folder.url), meta.status == .transcribed,
+            meta.id == folder.id,
+            (try? recordings.readManifest(in: folder.url) == nil) == true,
+            let data = try? Data(contentsOf: folder.url.appending(path: RecordingFiles.transcript)),
+            let transcript = try? EarmarkJSON.decoder.decode(Transcript.self, from: data),
+            transcript.recordingId == meta.id,
+            let text = try? Data(contentsOf: folder.url.appending(path: RecordingFiles.transcriptText)),
+            String(data: text, encoding: .utf8) != nil
+        else { return nil }
+        return try body(Self.event(from: meta))
+    }
+
+    private static func event(from meta: RecordingMeta) -> TranscriptReadyEvent {
+        TranscriptReadyEvent(
+            id: meta.transcriptPublication?.id ?? UUID(), recordingId: meta.id,
+            seriesKey: meta.event?.transcriptSeriesKey,
+            readyAt: meta.transcriptPublication?.readyAt.map(Date.init(timeIntervalSince1970:)))
+    }
+
+    func availableEvents(subscriptions: TranscriptSubscriptionStore) throws -> [TranscriptReadyEvent] {
+        guard FileManager.default.fileExists(atPath: recordings.root.path) else { return [] }
+        let folders = try recordings.list(RecordingFilter(status: .transcribed))
+        let markers = folders.compactMap(\.meta).filter { $0.transcriptPublication?.readyAt != nil }.map(
+            Self.event)
+        let newIds = try subscriptions.unreconciledIds(for: markers)
+        let pending = Set(try subscriptions.pendingDeliveries().map(\.recordingId))
+        let needed = newIds.union(pending)
+        return try folders.compactMap { folder in
+            guard let id = folder.id, needed.contains(id) else { return nil }
+            return try withReady(folder) { $0 }
+        }
+    }
+}
+
+/// Безопасно повторяет локальный wake. Orca может запустить несколько чатов, но право на обработку
+/// выдаёт только атомарный claim внутри потребителя.
+public struct TranscriptHookDispatcher: Sendable {
+    private let subscriptions: TranscriptSubscriptionStore
+    private let launch: @Sendable (UUID) async -> Bool
+
+    public struct Report: Encodable, Sendable {
+        public var accepted = 0
+        public var failed = 0
+    }
+
+    public init(subscriptions: TranscriptSubscriptionStore = .init()) {
+        self.init(subscriptions: subscriptions, launch: Self.runOrca)
+    }
+
+    init(subscriptions: TranscriptSubscriptionStore, launch: @escaping @Sendable (UUID) async -> Bool) {
+        self.subscriptions = subscriptions
+        self.launch = launch
+    }
+
+    public func dispatch(recordings: RecordingStore) async throws -> Report {
+        var report = Report()
+        guard try subscriptions.hasSubscriptions() else { return report }
+        let events = try TranscriptReadiness(recordings: recordings).availableEvents(
+            subscriptions: subscriptions)
+        try subscriptions.reconcile(events)
+        let readable = Set(events.map(\.recordingId))
+        for delivery in try subscriptions.pendingDeliveries() where readable.contains(delivery.recordingId) {
+            try Task.checkCancellation()
+            guard try subscriptions.reserveWake(for: delivery, retryAfter: 60) else { continue }
+            if await launch(delivery.automationId) { report.accepted += 1 } else { report.failed += 1 }
+        }
+        return report
+    }
+
+    private static func runOrca(automationId: UUID) async -> Bool {
+        let paths = ["/Applications/Orca.app/Contents/Resources/bin/orca", "/usr/local/bin/orca"]
+        guard let path = paths.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+            return false
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = [
+            "automations", "run", automationId.uuidString.lowercased(), "--environment", "local", "--json",
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        return await withCheckedContinuation { continuation in
+            process.terminationHandler = { child in
+                continuation.resume(
+                    returning: child.terminationReason == .exit && child.terminationStatus == 0)
+            }
+            do {
+                try process.run()
+            } catch {
+                process.terminationHandler = nil
+                continuation.resume(returning: false)
+                return
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20) {
+                if process.isRunning { process.terminate() }
+            }
+        }
+    }
+}

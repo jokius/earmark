@@ -70,7 +70,9 @@ public struct Meeting: Codable, Equatable, Sendable {
 
     /// Ссылка на событие для manifest и meta.json.
     public var eventRef: EventRef {
-        EventRef(id: eventId, externalId: externalId, start: start, end: end)
+        EventRef(
+            id: eventId, externalId: externalId, start: start, end: end,
+            seriesKey: TranscriptSeries.key(for: key.seriesId))
     }
 }
 

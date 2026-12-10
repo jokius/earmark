@@ -140,6 +140,7 @@ struct TranscribeNowRemoteTests {
         #expect(error == nil, "\(String(describing: error))")
         let meta = try fixture.meta
         #expect(meta.status == .transcribed)
+        #expect(meta.transcriptPublication?.readyAt != nil)
         let transcript = try EarmarkJSON.decoder.decode(
             Transcript.self, from: Data(contentsOf: fixture.file(RecordingFiles.transcript)))
         #expect(transcript.segments.map(\.text) == ["с сервера"])

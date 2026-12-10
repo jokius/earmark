@@ -151,10 +151,22 @@ struct TranscriberTests {
         let first = try await run(transcriber(fixture, engine), fixture)
         #expect(first.segments.map(\.text) == ["уже было", "собеседник"])
         #expect(engine.sampleCounts.count == 1)
+        let marker = try #require(try fixture.meta.transcriptPublication)
+        #expect(marker.readyAt != nil)
 
         let forced = try await run(transcriber(fixture, engine), fixture, force: true)
         #expect(forced.segments.map(\.text) == ["заново mic", "заново system"])
         #expect(engine.sampleCounts.count == 3)
+        #expect(try fixture.meta.transcriptPublication == marker)
+    }
+
+    @Test("Принудительный пересчёт старой готовой записи не включает её в новые подписки")
+    func forceLegacyTranscriptHasNoReadinessTime() async throws {
+        let fixture = try RecordingFixture(status: "transcribed")
+        let engine = FakeEngine([.success([]), .success([])])
+        _ = try await run(transcriber(fixture, engine), fixture, force: true)
+        let marker = try #require(try fixture.meta.transcriptPublication)
+        #expect(marker.readyAt == nil)
     }
 
     @Test("канал с чужим fingerprint (другие параметры) пересчитывается")

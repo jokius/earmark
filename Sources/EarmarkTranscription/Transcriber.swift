@@ -82,11 +82,17 @@ public struct Transcriber: Sendable {
             try publish(transcript, in: folder)
             try update(folder) { meta in
                 meta.status = .transcribed
+                if meta.transcriptPublication == nil {
+                    meta.transcriptPublication = TranscriptPublication(readyAt: .now)
+                }
                 meta.transcription.attempts = 0
                 meta.transcription.error = nil
                 meta.transcription.errorKind = nil
                 meta.transcription.fingerprint = channels.mic.fingerprint
             }
+            // Уведомление только будит локальный диспетчер. Источник истины — коммит meta.json.
+            DistributedNotificationCenter.default().postNotificationName(
+                TranscriptPublication.didPublish, object: nil, userInfo: nil, deliverImmediately: true)
             // Результат уже на диске: задача на сервере больше не нужна, её сбой успех не отменяет.
             if let remote, serverJob { try? await remote.server.delete(before.id) }
             return transcript
@@ -131,6 +137,9 @@ public struct Transcriber: Sendable {
                     + "retry with: earmark transcribe \(meta.id) --force")
         }
         try update(folder) { meta in
+            if meta.status == .transcribed && meta.transcriptPublication == nil {
+                meta.transcriptPublication = TranscriptPublication(readyAt: nil)
+            }
             if force {
                 meta.transcription.attempts = 0
                 meta.transcription.error = nil

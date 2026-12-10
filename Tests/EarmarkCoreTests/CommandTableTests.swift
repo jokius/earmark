@@ -8,8 +8,10 @@ struct CommandTableTests {
     /// Все команды спеки §9.3 — таблица обязана содержать ровно их.
     private let specPaths = [
         "status", "start", "stop", "upcoming", "calendars", "calendars enable", "calendars disable",
-        "recordings", "recording", "move", "merge", "transcript", "transcribe", "model status",
-        "model download",
+        "recordings", "recording", "move", "merge", "transcript", "transcribe",
+        "subscriptions add", "subscriptions list", "subscriptions remove", "subscriptions claim",
+        "subscriptions claims", "subscriptions settle", "subscriptions dispatch",
+        "model status", "model download",
         "model import",
         "config list", "config get", "config set", "config reset", "doctor", "permissions request", "mcp",
         "help",

@@ -34,13 +34,17 @@ public struct EventRef: Codable, Equatable, Sendable {
     public var externalId: String
     public var start: Date
     public var end: Date
+    public var seriesKey: String?
 
-    public init(id: String, externalId: String, start: Date, end: Date) {
+    public init(id: String, externalId: String, start: Date, end: Date, seriesKey: String? = nil) {
         self.id = id
         self.externalId = externalId
         self.start = start
         self.end = end
+        self.seriesKey = seriesKey
     }
+
+    public var transcriptSeriesKey: String? { seriesKey ?? TranscriptSeries.key(for: externalId) }
 }
 
 public enum RecordingTrigger: String, Codable, Sendable { case calendar, manual }
@@ -62,14 +66,18 @@ public struct UpcomingItem: Codable, Equatable, Sendable {
     public var end: Date
     /// start − lead этого календаря: момент, когда запись реально начнётся.
     public var recordAt: Date
+    public var seriesKey: String?
 
-    public init(eventId: String, title: String, calendar: CalendarRef, start: Date, end: Date, recordAt: Date)
-    {
+    public init(
+        eventId: String, title: String, calendar: CalendarRef, start: Date, end: Date, recordAt: Date,
+        seriesKey: String? = nil
+    ) {
         self.eventId = eventId
         self.title = title
         self.calendar = calendar
         self.start = start
         self.end = end
         self.recordAt = recordAt
+        self.seriesKey = seriesKey
     }
 }

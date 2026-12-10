@@ -44,6 +44,7 @@ enum MenuIcon {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
+    private let transcriptHooks = TranscriptHookService()
     private let logger = Logger(subsystem: EarmarkPaths.bundleID, category: "app")
     private var terminateSignal: (any DispatchSourceSignal)?
 
@@ -84,10 +85,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         model.start()
+        transcriptHooks.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         logger.notice("exiting, pid \(ProcessInfo.processInfo.processIdentifier)")
+        transcriptHooks.stop()
         model.shutdown()
     }
 

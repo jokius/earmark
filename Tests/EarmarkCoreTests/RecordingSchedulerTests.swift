@@ -293,7 +293,10 @@ struct SchedulerTimelineTests {
     func otherAppTakesOver() {
         let log = run(
             from: "09:58:00", to: "11:20:00",
-            [meeting("Daily", "10:00:00", "10:30:00"), meeting("Sync", "11:00:00", "11:15:00", in: personal)],
+            [
+                meeting("Daily", "10:00:00", "10:30:00"),
+                meeting("Sync", "11:00:00", "11:15:00", in: personal),
+            ],
             calls: [
                 Call(app: "Teams", from: "09:59:30", to: "10:59:50"),
                 Call(app: "Chrome", from: "10:59:30", to: "11:20:00"),
@@ -378,7 +381,8 @@ struct SchedulerQueriesTests {
                 == UpcomingItem(
                     eventId: "Running@cal-work", title: "Running",
                     calendar: CalendarRef(id: "cal-work", title: "Work"),
-                    start: at("09:30:00"), end: at("10:30:00"), recordAt: at("09:29:00")))
+                    start: at("09:30:00"), end: at("10:30:00"), recordAt: at("09:29:00"),
+                    seriesKey: TranscriptSeries.key(for: "Running")))
         // auto_record выключен — записано не будет ничего, и обещать нечего (за ним и status.next).
         #expect(
             RecordingScheduler.upcoming(

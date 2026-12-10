@@ -61,6 +61,8 @@ public struct RecordingMeta: Codable, Equatable, Sendable {
     public var audio: AudioInfo?
     public var recovered: Bool = false
     public var transcription: TranscriptionState = .init()
+    /// Маркер первой публикации живёт на записи и переживает повторы и склейку.
+    public var transcriptPublication: TranscriptPublication?
     /// EarmarkVersion.current (Task 1) — единственный источник версии.
     public var appVersion: String
 

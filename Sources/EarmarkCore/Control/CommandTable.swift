@@ -121,6 +121,42 @@ public enum CommandTable {
             ],
             needsApp: true, mcpTool: "transcribe_recording", readOnly: false),
         CommandSpec(
+            path: ["subscriptions", "add"], summary: "Send ready transcripts to a local Orca automation",
+            arguments: [automationID],
+            options: [
+                flag("--all", "All new ready transcripts"), value("--recording", "Exact recording id"),
+                value("--series", "Series key from an upcoming event"),
+                value("--series-from", "Take the series key from a recording id"),
+                flag("--include-ready", "Include an existing transcript, with --recording"),
+            ], needsApp: false, mcpTool: "subscribe_transcripts", readOnly: false),
+        CommandSpec(
+            path: ["subscriptions", "list"], summary: "List subscriptions for an Orca automation",
+            arguments: [automationID], needsApp: false, mcpTool: "list_transcript_subscriptions",
+            readOnly: true),
+        CommandSpec(
+            path: ["subscriptions", "remove"], summary: "Remove a transcript subscription",
+            arguments: [automationID, ArgSpec(name: "id", help: "Subscription UUID", required: true)],
+            needsApp: false, mcpTool: "unsubscribe_transcripts", readOnly: false),
+        CommandSpec(
+            path: ["subscriptions", "claim"],
+            summary: "Claim one ready transcript before processing it; null means no work",
+            arguments: [automationID], needsApp: false, mcpTool: "claim_ready_transcript", readOnly: false),
+        CommandSpec(
+            path: ["subscriptions", "claims"], summary: "Inspect claims awaiting publication confirmation",
+            arguments: [automationID], needsApp: false, readOnly: true),
+        CommandSpec(
+            path: ["subscriptions", "settle"], summary: "Settle a claim after checking the Orca result",
+            arguments: [automationID, ArgSpec(name: "id", help: "Claim UUID", required: true)],
+            options: [
+                flag("--published", "Result was published"),
+                flag("--unpublished", "Run ended without a result"),
+            ],
+            needsApp: false, readOnly: false),
+        CommandSpec(
+            path: ["subscriptions", "dispatch"],
+            summary: "Check for ready transcripts and wake local Orca once",
+            needsApp: false, readOnly: false),
+        CommandSpec(
             path: ["model", "status"], summary: "Whisper model state: missing, downloading, ready or corrupt",
             needsApp: false, readOnly: true),
         CommandSpec(
@@ -229,6 +265,7 @@ public enum CommandTable {
     static let calendarID = ArgSpec(name: "id", help: "Calendar id from `earmark calendars`", required: true)
     static let recordingID = ArgSpec(
         name: "id", help: "Recording id from `earmark recordings`", required: true)
+    static let automationID = ArgSpec(name: "automation", help: "Local Orca automation UUID", required: true)
 
     static func configKey(required: Bool) -> ArgSpec {
         ArgSpec(name: "key", help: "Config key from `earmark config list`", required: required)
@@ -328,7 +365,8 @@ public enum CommandTable {
                     "readOnlyHint": .bool(spec.readOnly),
                     "destructiveHint": false,
                     // повторный старт возвращает идущую запись, повторный стоп — no-op; очередь — нет
-                    "idempotentHint": .bool(name != "transcribe_recording"),
+                    "idempotentHint": .bool(
+                        name != "transcribe_recording" && name != "claim_ready_transcript"),
                     "openWorldHint": false,
                 ],
             ]

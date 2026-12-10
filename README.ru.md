@@ -179,6 +179,37 @@ recording». **Attach to previous** дописывает звук в конец 
 Коды выхода: 0 ok · 1 operation_failed · 2 not_found · 3 app_not_running · 4 permission_denied ·
 64 invalid_arguments · 65 bad_data · 69 unavailable · 75 busy.
 
+### Подписки на расшифровки в Orca
+
+Создай локальную автоматизацию `orca automations create --bot <бот> --name "Transcript review"
+--trigger hourly --disabled --runs-in chat --results-to chat --prompt <промпт>` и возьми UUID из
+ответа. Отключённая автоматизация запускается только по явному вызову. Подставь UUID в промпт через
+`orca automations edit <uuid-автоматизации> --prompt <промпт>`. Первым шагом в промпте вызови
+`earmark subscriptions claim <uuid-автоматизации>` или MCP-инструмент `claim_ready_transcript`.
+При `null` заверши работу без сводки. Иначе используй возвращённый `recording_id` в согласованном
+локальном сценарии чтения и верни сводку в личный чат Orca. Исходный текст остаётся вне вывода
+инструментов, промптов, журналов и внешних каналов.
+
+```sh
+earmark subscriptions add <uuid-автоматизации> --series-from 20990101-0900-0001
+earmark subscriptions list <uuid-автоматизации>
+earmark subscriptions remove <uuid-автоматизации> <uuid-подписки>
+```
+
+Выбери одно правило. `--all` включает все будущие расшифровки, `--recording <id>` выбирает одну
+запись, а `--series <series_key>` использует ключ из `earmark upcoming` или поля `event.series_key`
+записи. `--series-from` определяет ключ по известному вхождению. `--include-ready` вместе с точным
+ID включает уже доступную расшифровку. В MCP есть `subscribe_transcripts`,
+`list_transcript_subscriptions` и `unsubscribe_transcripts`.
+
+Приложение вызывает Orca после сохранения результата любого режима и проверяет очередь при старте.
+`earmark subscriptions dispatch` выполняет один проход вручную. Успех команды Orca означает приём
+запуска. Потерянный ответ может привести к повторному запуску, а постоянный захват позволяет
+обработать запись один раз. `earmark subscriptions claims <uuid-автоматизации>` показывает захваты.
+После проверки результата используй `earmark subscriptions settle <uuid-автоматизации>
+<uuid-захвата> --published`. Если подтверждено, что запуск завершился без результата, используй
+`--unpublished`. До сверки захват сохраняется даже после перезапуска.
+
 ## Настройки
 
 `~/Library/Application Support/earmark/config.json` пишет только app. Настройки меняйте через

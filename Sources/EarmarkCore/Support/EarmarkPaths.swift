@@ -8,6 +8,8 @@ import Foundation
 /// RecordingStore(root:) и т.п.
 public enum EarmarkPaths {
     public static let bundleID = "com.konayre.earmark"
+    /// App marks remote workers so a concurrent config change cannot start local Whisper in them.
+    public static let remoteOnlyWorkerVariable = "EARMARK_REMOTE_ONLY_WORKER"
 
     /// Корень служебных файлов: $EARMARK_HOME или ~/Library/Application Support/earmark.
     public static var supportDir: URL {

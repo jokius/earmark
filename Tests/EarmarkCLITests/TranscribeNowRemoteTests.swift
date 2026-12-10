@@ -109,6 +109,22 @@ private func tone(_ frame: Int) -> Float { sin(Float(frame) * 0.05) * 0.2 }
 
 @Suite("CLI: earmark transcribe --now в удалённом режиме (EARMARK_HOME)", .serialized)
 struct TranscribeNowRemoteTests {
+    @Test("удалённый воркер очереди не переходит на локальный whisper после смены конфига")
+    func remoteWorkerExitsWhenModeChanges() async throws {
+        let fixture = try RecordingFixture(left: tone, right: tone)
+        let home = try Home(token: .missing)
+        try home.configure(fixture, url: "", remote: false)
+
+        let error = try await withEnvironment([EarmarkPaths.remoteOnlyWorkerVariable: "1"]) {
+            try await transcribe(home)
+        }
+
+        #expect(error?.exitCode == ExitCode.unavailable.rawValue)
+        #expect(error?.message == "remote transcription was disabled before the worker started")
+        #expect(try fixture.meta.status == .recorded)
+        #expect(try fixture.meta.transcription.attempts == 0)
+    }
+
     @Test("токен в EARMARK_HOME, models/ пуст, VAD нет — расшифровано сервером: локальная модель не нужна")
     func remoteWithoutLocalModel() async throws {
         let fixture = try RecordingFixture(left: tone, right: tone)

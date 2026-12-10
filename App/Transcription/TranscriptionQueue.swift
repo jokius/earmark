@@ -15,6 +15,7 @@ final class TranscriptionQueue {
     private struct Job {
         let id: String
         let force: Bool
+        let needsLocalModel: Bool
         let folder: URL
         /// meta до запуска — для revert, если воркер убит сигналом и не вернул её сам.
         let before: RecordingMeta
@@ -162,7 +163,10 @@ final class TranscriptionQueue {
     // MARK: - внутреннее
 
     private func tick(now: Date = .now) {
-        let blocked = isRecording() || !config().transcriptionEnabled
+        let settings = config()
+        let needsModel = !settings.remoteTranscriptionEnabled
+        let blocked =
+            !settings.transcriptionEnabled || (running?.needsLocalModel ?? needsModel) && isRecording()
         if let job = running {
             if let preemptedAt = job.preemptedAt {
                 if now.timeIntervalSince(preemptedAt) >= Self.killGrace && job.process.isRunning {
@@ -170,8 +174,8 @@ final class TranscriptionQueue {
                     kill(job.process.processIdentifier, SIGKILL)
                 }
             } else if blocked {
-                // Вытеснение (§8.4): запись важнее, и 2 ГБ воркера ей ни к чему. SIGSTOP не годится —
-                // процесс держал бы память всю запись. Выключенная транскрипция вытесняет так же.
+                // Запись вытесняет локальный whisper: SIGSTOP оставил бы его модель в памяти.
+                // Выключение расшифровки останавливает воркер в обоих режимах.
                 running?.preemptedAt = now
                 job.process.terminate()
             }
@@ -181,7 +185,6 @@ final class TranscriptionQueue {
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
         guard !blocked, !hot else { return }
         // Удалённый режим модель на маке не использует: её не ждём и не качаем.
-        let needsModel = !config().remoteTranscriptionEnabled
         if waitingForModel && needsModel {
             // Работа могла исчезнуть (записи удалили): раз в минуту сверяемся, иначе после неудачной
             // загрузки 1.6 ГБ качались бы впустую — модель нужна, только когда есть что расшифровать (§8.2).
@@ -200,7 +203,7 @@ final class TranscriptionQueue {
             waitingForModel = true
             return
         }
-        launch(next, now: now)
+        launch(next, needsLocalModel: needsModel, now: now)
     }
 
     private func nextRequest(now: Date) -> Request? {
@@ -228,7 +231,7 @@ final class TranscriptionQueue {
         return Request(id: id, force: false)
     }
 
-    private func launch(_ request: Request, now: Date) {
+    private func launch(_ request: Request, needsLocalModel: Bool, now: Date) {
         guard let worker else { return }
         let found: RecordingFolder?
         do {
@@ -245,6 +248,13 @@ final class TranscriptionQueue {
         let process = Process()
         process.executableURL = worker
         process.arguments = ["transcribe", request.id, "--now"] + (request.force ? ["--force"] : [])
+        if !needsLocalModel {
+            // CLI перечитывает конфиг в своём процессе. Смена режима после launch не должна
+            // запустить локальный whisper, пока запись защищена только от локального воркера.
+            var environment = ProcessInfo.processInfo.environment
+            environment[EarmarkPaths.remoteOnlyWorkerVariable] = "1"
+            process.environment = environment
+        }
         // .utility, а не .background: на .background загрузка модели и VAD медленнее вчетверо
         // (замер, §8.4). Выставляется строго до run(): после запуска свойство только для чтения.
         process.qualityOfService = .utility
@@ -273,7 +283,8 @@ final class TranscriptionQueue {
         }
         requests.removeAll { $0.id == request.id }
         running = Job(
-            id: id, force: request.force, folder: folder.url, before: meta, process: process,
+            id: id, force: request.force, needsLocalModel: needsLocalModel, folder: folder.url, before: meta,
+            process: process,
             output: read(output.fileHandleForReading, id: id))
         progress = nil
         lastWorkerError = nil

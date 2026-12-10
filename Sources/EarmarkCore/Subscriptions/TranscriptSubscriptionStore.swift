@@ -130,7 +130,9 @@ public struct TranscriptSubscriptionStore: Sendable {
 
     /// Без eventId берёт следующую запись для этой автоматизации. Захват сохраняется до выдачи.
     /// Повторный запуск и перезапуск процесса не дают второй захват того же события.
-    public func claim(automationId: UUID, eventId: UUID? = nil) throws -> TranscriptDeliveryClaim? {
+    public func claim(automationId: UUID, eventId: UUID? = nil, revision: String? = nil) throws
+        -> TranscriptDeliveryClaim?
+    {
         try update { state in
             guard
                 let entry = state.deliveries[automationId]?.values.filter({
@@ -139,7 +141,24 @@ public struct TranscriptSubscriptionStore: Sendable {
             else { return nil }
             let claim = TranscriptDeliveryClaim(delivery: entry.delivery, id: UUID())
             state.deliveries[automationId]?[entry.delivery.recordingId]?.state = .claimed(id: claim.id)
+            state.deliveries[automationId]?[entry.delivery.recordingId]?.claimRevision = revision
             return claim
+        }
+    }
+
+    func verifyClaim(_ claim: TranscriptDeliveryClaim, revision: String) throws {
+        try update { state in
+            let delivery = claim.delivery
+            guard let entry = state.deliveries[delivery.automationId]?[delivery.recordingId],
+                entry.delivery == delivery, entry.state == .claimed(id: claim.id)
+            else { throw EarmarkError.notFound("no active claim for this automation") }
+            guard entry.claimRevision == revision else {
+                throw EarmarkError(
+                    code: "publication_changed",
+                    message:
+                        "the claim belongs to a different transcript revision; reconcile before reclaiming",
+                    exitCode: .badData)
+            }
         }
     }
 
@@ -155,33 +174,46 @@ public struct TranscriptSubscriptionStore: Sendable {
     /// Подтверждает публикацию результата. Повтор подтверждения тем же захватом — успешный no-op.
     @discardableResult
     public func complete(_ claim: TranscriptDeliveryClaim) throws -> Bool {
-        try update { state in
-            let delivery = claim.delivery
-            guard var entry = state.deliveries[delivery.automationId]?[delivery.recordingId],
-                entry.delivery == delivery
-            else { return false }
-            if entry.state == .completed(id: claim.id) { return true }
-            guard entry.state == .claimed(id: claim.id) else { return false }
-            entry.state = .completed(id: claim.id)
-            entry.subscriptionIds.removeAll()
-            state.deliveries[delivery.automationId]?[delivery.recordingId] = entry
-            return true
-        }
+        try settle(
+            automationId: claim.delivery.automationId, claimId: claim.id,
+            published: true, delivery: claim.delivery
+        ).settled
     }
 
     /// Для сверки после завершения прерванного запуска: вызывающий должен подтвердить, что результат
     /// не был опубликован и этот запуск уже не может его опубликовать. По таймеру захват не снимается.
     @discardableResult
     public func releaseUnpublished(_ claim: TranscriptDeliveryClaim) throws -> Bool {
+        try settle(
+            automationId: claim.delivery.automationId, claimId: claim.id,
+            published: false, delivery: claim.delivery
+        ).settled
+    }
+
+    public func settle(automationId: UUID, claimId: UUID, published: Bool) throws -> TranscriptClaimSettlement
+    {
+        try settle(automationId: automationId, claimId: claimId, published: published, delivery: nil)
+    }
+
+    private func settle(
+        automationId: UUID, claimId: UUID, published: Bool, delivery: TranscriptDelivery?
+    ) throws -> TranscriptClaimSettlement {
         try update { state in
-            let delivery = claim.delivery
-            guard var entry = state.deliveries[delivery.automationId]?[delivery.recordingId],
-                entry.delivery == delivery, entry.state == .claimed(id: claim.id)
-            else { return false }
-            entry.state = .pending
-            state.deliveries[delivery.automationId]?[delivery.recordingId] =
-                entry.subscriptionIds.isEmpty ? nil : entry
-            return true
+            guard
+                var entry = state.deliveries[automationId]?.values.first(where: {
+                    (delivery == nil || $0.delivery == delivery)
+                        && ($0.state == .claimed(id: claimId) || $0.state == .completed(id: claimId))
+                })
+            else { return .unknownClaim }
+            if entry.state == .completed(id: claimId) {
+                return published ? .alreadyPublished : .unknownClaim
+            }
+            if published { entry.subscriptionIds.removeAll() }
+            entry.claimRevision = nil
+            entry.state = published ? .completed(id: claimId) : .pending
+            state.deliveries[automationId]?[entry.delivery.recordingId] =
+                !published && entry.subscriptionIds.isEmpty ? nil : entry
+            return published ? .published : .released
         }
     }
 
@@ -248,6 +280,7 @@ private struct DeliveryEntry: Codable, Equatable {
     let delivery: TranscriptDelivery
     var subscriptionIds: Set<UUID>
     var state: DeliveryState = .pending
+    var claimRevision: String?
 }
 
 private enum DeliveryState: Codable, Equatable {

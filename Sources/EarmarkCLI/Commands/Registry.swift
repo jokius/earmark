@@ -45,6 +45,7 @@ public enum Registry {
             "subscriptions list": SubscriptionCommands.list,
             "subscriptions remove": SubscriptionCommands.remove,
             "subscriptions claim": SubscriptionCommands.claim,
+            "subscriptions read-claim": SubscriptionCommands.readClaim,
             "subscriptions claims": SubscriptionCommands.claims,
             "subscriptions settle": SubscriptionCommands.settle,
             "subscriptions dispatch": SubscriptionCommands.dispatch,

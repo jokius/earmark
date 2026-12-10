@@ -54,6 +54,12 @@ enum DiskCommands {
         let transcript = try disk("cannot read transcript.json") {
             try EarmarkJSON.decoder.decode(Transcript.self, from: Data(contentsOf: url))
         }
+        return try renderTranscript(transcript, parsed, context)
+    }
+
+    static func renderTranscript(
+        _ transcript: Transcript, _ parsed: ParsedCommand, _ context: CLIContext
+    ) throws(EarmarkError) -> JSONValue {
         switch parsed.options["format"] ?? "txt" {
         case "txt":
             let config = try context.loadConfig()

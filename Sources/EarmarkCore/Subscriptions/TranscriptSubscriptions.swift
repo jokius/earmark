@@ -7,10 +7,19 @@ public struct TranscriptPublication: Codable, Equatable, Sendable {
     public let id: UUID
     /// nil для старой записи, уже имевшей расшифровку до появления подписок.
     public let readyAt: TimeInterval?
+    /// Отпечаток пары файлов в последней успешно сохранённой публикации.
+    public var revision: String?
 
     public init(id: UUID = UUID(), readyAt: Date?) {
         self.id = id
         self.readyAt = readyAt?.timeIntervalSince1970
+    }
+
+    public static func revision(json: Data, text: Data) -> String {
+        var hash = SHA256()
+        hash.update(data: Data(SHA256.hash(data: json)))
+        hash.update(data: Data(SHA256.hash(data: text)))
+        return Data(hash.finalize()).base64EncodedString()
     }
 }
 
@@ -69,4 +78,13 @@ public struct TranscriptDelivery: Codable, Equatable, Sendable {
 public struct TranscriptDeliveryClaim: Codable, Equatable, Sendable {
     public let delivery: TranscriptDelivery
     public let id: UUID
+}
+
+public enum TranscriptClaimSettlement: String, Encodable, Sendable {
+    case published
+    case alreadyPublished = "already_published"
+    case released
+    case unknownClaim = "unknown_claim"
+
+    public var settled: Bool { self != .unknownClaim }
 }

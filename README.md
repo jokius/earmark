@@ -188,9 +188,11 @@ Create one local bot automation with `orca automations create --bot <bot> --name
 the response. The disabled automation runs only when called manually. Use `orca automations edit
 <automation-uuid> --prompt <prompt>` to insert the UUID into the prompt. It must first call
 `earmark subscriptions claim <automation-uuid>` or the `claim_ready_transcript` MCP tool. If the
-claim returns `null`, finish without a summary. Otherwise use the returned `recording_id` in the
-approved local transcript workflow and send the summary to the private Orca chat. Keep raw text
-out of tool output, prompts, logs and external channels.
+claim returns `null`, finish without a summary. Pass its `claim_id` to
+`earmark subscriptions read-claim <automation-uuid> <claim-id>` or the `read_claimed_transcript` MCP tool. Continue with
+`--offset` for the next page. Send the summary to the private Orca chat. The wake, claim and
+dispatch counters contain no transcript text. Both `read-claim` and `transcript` return source text
+to the calling tool. The transcript can appear in tool history and reach the agent's model.
 
 ```sh
 earmark subscriptions add <automation-uuid> --series-from 20990101-0900-0001
@@ -210,7 +212,12 @@ acceptance. A lost response can cause a later wake, and the durable claim preven
 for the same record. `earmark subscriptions claims <automation-uuid>` lists holds. Use
 `earmark subscriptions settle <automation-uuid> <claim-uuid> --published` after verifying the result
 or `--unpublished` after verifying the run ended without a result. An unresolved hold survives
-restart and stays unavailable for another claim.
+restart and stays unavailable for another claim. A repeated `--published` returns
+`already_published` for the same automation and claim, and `unknown_claim` for an unknown claim.
+If reading returns `busy`, retry the same claim and offset without posting a partial summary.
+If it returns `publication_changed`, stop the run and verify that no summary was posted before
+releasing the claim with `--unpublished`. The next claim can then read the new revision from the
+beginning.
 
 ## Configuration
 

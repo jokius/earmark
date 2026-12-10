@@ -102,11 +102,7 @@ public enum CommandTable {
         CommandSpec(
             path: ["transcript"], summary: "Transcript in pages of words; continue with next_offset",
             arguments: [recordingID],
-            options: [
-                value("--offset", "Word offset to start from (integer, default 0)"),
-                value("--words", "Words per page (integer, default 200, max 500)"),
-                value("--format", "txt (dialogue) or json (segments)"),
-            ],
+            options: transcriptOptions,
             needsApp: false, mcpTool: "get_transcript", readOnly: true),
         CommandSpec(
             path: ["transcribe"],
@@ -139,8 +135,13 @@ public enum CommandTable {
             needsApp: false, mcpTool: "unsubscribe_transcripts", readOnly: false),
         CommandSpec(
             path: ["subscriptions", "claim"],
-            summary: "Claim one ready transcript before processing it; null means no work",
+            summary: "Claim one ready transcript and return its claim_id; null means no work",
             arguments: [automationID], needsApp: false, mcpTool: "claim_ready_transcript", readOnly: false),
+        CommandSpec(
+            path: ["subscriptions", "read-claim"],
+            summary: "Read the transcript of an active claim; retry busy with the same claim_id",
+            arguments: [automationID, ArgSpec(name: "id", help: "Claim UUID", required: true)],
+            options: transcriptOptions, needsApp: false, mcpTool: "read_claimed_transcript", readOnly: true),
         CommandSpec(
             path: ["subscriptions", "claims"], summary: "Inspect claims awaiting publication confirmation",
             arguments: [automationID], needsApp: false, readOnly: true),
@@ -266,6 +267,12 @@ public enum CommandTable {
     static let recordingID = ArgSpec(
         name: "id", help: "Recording id from `earmark recordings`", required: true)
     static let automationID = ArgSpec(name: "automation", help: "Local Orca automation UUID", required: true)
+
+    private static let transcriptOptions = [
+        value("--offset", "Word offset to start from (integer, default 0)"),
+        value("--words", "Words per page (integer, default 200, max 500)"),
+        value("--format", "txt (dialogue) or json (segments)"),
+    ]
 
     static func configKey(required: Bool) -> ArgSpec {
         ArgSpec(name: "key", help: "Config key from `earmark config list`", required: required)

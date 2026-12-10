@@ -17,7 +17,7 @@ struct MCPToolTableTests {
                 "set_calendar_enabled", "list_recordings", "get_recording", "move_recording",
                 "get_transcript", "transcribe_recording",
                 "subscribe_transcripts", "list_transcript_subscriptions", "unsubscribe_transcripts",
-                "claim_ready_transcript",
+                "claim_ready_transcript", "read_claimed_transcript",
                 "get_config", "set_config", "reset_config", "doctor",
             ])
         let readOnly = Set(
@@ -26,7 +26,8 @@ struct MCPToolTableTests {
         #expect(
             readOnly == [
                 "get_status", "list_upcoming_events", "list_calendars", "list_recordings", "get_recording",
-                "get_transcript", "list_transcript_subscriptions", "get_config", "doctor",
+                "get_transcript", "list_transcript_subscriptions", "read_claimed_transcript", "get_config",
+                "doctor",
             ])
         for tool in tools {
             #expect(tool["annotations"]?["destructiveHint"] == false)
@@ -36,6 +37,7 @@ struct MCPToolTableTests {
         #expect(byName["start_recording"]?["annotations"]?["idempotentHint"] == true)
         #expect(byName["stop_recording"]?["annotations"]?["idempotentHint"] == true)
         #expect(byName["claim_ready_transcript"]?["annotations"]?["idempotentHint"] == false)
+        #expect(byName["read_claimed_transcript"]?["inputSchema"]?["required"] == ["automation", "id"])
 
         let calendar = try #require(byName["set_calendar_enabled"]?["inputSchema"])
         #expect(calendar["required"] == ["id", "enabled"])

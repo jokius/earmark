@@ -8,7 +8,7 @@ public struct TranscriptReadiness: Sendable {
 
     public func event(recordingId: String) throws -> TranscriptReadyEvent? {
         guard let folder = try recordings.find(id: recordingId) else { return nil }
-        return try withReady(folder) { $0 }
+        return try withReady(folder) { $0.event }
     }
 
     public func claim(automationId: UUID, subscriptions: TranscriptSubscriptionStore) throws
@@ -18,8 +18,11 @@ public struct TranscriptReadiness: Sendable {
             guard let folder = try recordings.find(id: delivery.recordingId) else { continue }
             if let claim = try withReady(
                 folder,
-                { _ in
-                    try subscriptions.claim(automationId: automationId, eventId: delivery.eventId)
+                { publication -> TranscriptDeliveryClaim? in
+                    guard publication.event.readyAt == nil || publication.event.id == delivery.eventId
+                    else { return nil }
+                    return try subscriptions.claim(
+                        automationId: automationId, eventId: delivery.eventId, revision: publication.revision)
                 })
             {
                 return claim
@@ -28,9 +31,33 @@ public struct TranscriptReadiness: Sendable {
         return nil
     }
 
+    public func readClaim(automationId: UUID, claimId: UUID, subscriptions: TranscriptSubscriptionStore)
+        throws -> Transcript
+    {
+        guard
+            let claim = try subscriptions.inFlightClaims(automationId: automationId)
+                .first(where: { $0.id == claimId })
+        else { throw EarmarkError.notFound("no active claim for this automation") }
+        guard let folder = try recordings.find(id: claim.delivery.recordingId),
+            let transcript = try withReady(
+                folder,
+                { publication in
+                    try subscriptions.verifyClaim(claim, revision: publication.revision)
+                    return publication.transcript
+                })
+        else { throw EarmarkError.busy("claimed transcript is not ready; retry the same claim") }
+        return transcript
+    }
+
+    private struct ReadyPublication {
+        let event: TranscriptReadyEvent
+        let revision: String
+        let transcript: Transcript
+    }
+
     /// Читаем под тем же lock, что публикация, склейка и перенос. Пустая расшифровка допустима.
     private func withReady<Result>(
-        _ folder: RecordingFolder, _ body: (TranscriptReadyEvent) throws -> Result?
+        _ folder: RecordingFolder, _ body: (ReadyPublication) throws -> Result?
     ) throws -> Result? {
         guard folder.status == .transcribed,
             let lock = try? FileLock.tryAcquire(at: folder.url.appending(path: RecordingFiles.transcribeLock))
@@ -45,7 +72,13 @@ public struct TranscriptReadiness: Sendable {
             let text = try? Data(contentsOf: folder.url.appending(path: RecordingFiles.transcriptText)),
             String(data: text, encoding: .utf8) != nil
         else { return nil }
-        return try body(Self.event(from: meta))
+        let revision = TranscriptPublication.revision(json: data, text: text)
+        if let committed = meta.transcriptPublication?.revision, committed != revision { return nil }
+        let publicationID = meta.transcriptPublication?.id.uuidString ?? "legacy"
+        return try body(
+            ReadyPublication(
+                event: Self.event(from: meta), revision: "\(publicationID):\(revision)",
+                transcript: transcript))
     }
 
     private static func event(from meta: RecordingMeta) -> TranscriptReadyEvent {
@@ -65,7 +98,7 @@ public struct TranscriptReadiness: Sendable {
         let needed = newIds.union(pending)
         return try folders.compactMap { folder in
             guard let id = folder.id, needed.contains(id) else { return nil }
-            return try withReady(folder) { $0 }
+            return try withReady(folder) { $0.event }
         }
     }
 }

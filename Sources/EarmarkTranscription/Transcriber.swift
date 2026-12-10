@@ -57,7 +57,15 @@ public struct Transcriber: Sendable {
         guard let lock = try Self.tryLock(folder) else {
             throw .busy("another process is already transcribing this recording")
         }
-        defer { lock.release() }
+        var published = false
+        defer {
+            lock.release()
+            if published {
+                // Сервис читает meta под тем же lock. Сигнал отправляем после его снятия.
+                DistributedNotificationCenter.default().postNotificationName(
+                    TranscriptPublication.didPublish, object: nil, userInfo: nil, deliverImmediately: true)
+            }
+        }
         // Удалённый fingerprint известен только из ответа сервера: в meta он попадает с результатом.
         let before = try claim(folder, force: force, fingerprint: remote == nil ? Self.fingerprint : nil)
         let language = self.language(of: before)
@@ -79,22 +87,22 @@ public struct Transcriber: Sendable {
             let transcript = Transcript(
                 recordingId: before.id, model: channels.mic.model, language: language,
                 segments: TranscriptMerge.merge(mic: channels.mic, system: channels.system))
-            try publish(transcript, in: folder)
+            let revision = try publish(transcript, in: folder)
             try update(folder) { meta in
                 meta.status = .transcribed
                 if meta.transcriptPublication == nil {
                     meta.transcriptPublication = TranscriptPublication(readyAt: .now)
                 }
+                meta.transcriptPublication?.revision = revision
                 meta.transcription.attempts = 0
                 meta.transcription.error = nil
                 meta.transcription.errorKind = nil
                 meta.transcription.fingerprint = channels.mic.fingerprint
             }
-            // Уведомление только будит локальный диспетчер. Источник истины — коммит meta.json.
-            DistributedNotificationCenter.default().postNotificationName(
-                TranscriptPublication.didPublish, object: nil, userInfo: nil, deliverImmediately: true)
             // Результат уже на диске: задача на сервере больше не нужна, её сбой успех не отменяет.
+            // Держим lock до DELETE, чтобы повтор не создал свежую задачу под тем же ID раньше очистки.
             if let remote, serverJob { try? await remote.server.delete(before.id) }
+            published = true
             return transcript
         } catch {
             // Отмену и настоящую ошибку разом отдаём как отмену: незасчитанная попытка и exit 75
@@ -217,10 +225,14 @@ public struct Transcriber: Sendable {
 
     /// txt раньше json: потребители считают появление transcript.json сигналом «готово» (§7.3),
     /// и к этому моменту txt уже должен лежать рядом.
-    private func publish(_ transcript: Transcript, in folder: URL) throws(EarmarkError) {
+    private func publish(_ transcript: Transcript, in folder: URL) throws(EarmarkError) -> String {
         let text = TranscriptRender.text(transcript, labelMe: config.labelMe, labelThem: config.labelThem)
-        try Self.writeData(Data(text.utf8), to: folder.appending(path: RecordingFiles.transcriptText))
-        try Self.writeJSON(transcript, to: folder.appending(path: RecordingFiles.transcript))
+        let textData = Data(text.utf8)
+        let url = folder.appending(path: RecordingFiles.transcript)
+        let jsonData = try Self.encodeJSON(transcript, for: url)
+        try Self.writeData(textData, to: folder.appending(path: RecordingFiles.transcriptText))
+        try Self.writeData(jsonData, to: url)
+        return TranscriptPublication.revision(json: jsonData, text: textData)
     }
 
     /// Сколько стоила неудача: вытеснение и environmental — ничего (статус и весь блок transcription —
@@ -295,13 +307,15 @@ public struct Transcriber: Sendable {
     }
 
     static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws(EarmarkError) {
-        let data: Data
+        try writeData(encodeJSON(value, for: url), to: url)
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T, for url: URL) throws(EarmarkError) -> Data {
         do {
-            data = try EarmarkJSON.encoder.encode(value)
+            return try EarmarkJSON.encoder.encode(value)
         } catch {
             throw .operationFailed("\(url.lastPathComponent): \(error.localizedDescription)")
         }
-        try writeData(data, to: url)
     }
 
     private static func writeData(_ data: Data, to url: URL) throws(EarmarkError) {

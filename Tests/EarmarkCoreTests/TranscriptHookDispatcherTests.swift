@@ -68,6 +68,79 @@ struct TranscriptHookDispatcherTests {
         #expect(try reopened.pendingDeliveries().isEmpty)
     }
 
+    @Test("Чтение защищено захватом, блокировкой и версией публикации")
+    func readClaim() async throws {
+        let fixture = Fixture()
+        let recordingId = "one"
+        let automation = UUID()
+        let publication = TranscriptPublication(readyAt: nil)
+        try fixture.write(recordingId, publication: publication)
+        let ledger = TranscriptSubscriptionStore(url: fixture.ledger)
+        let reader = TranscriptReadiness(recordings: fixture.recordings)
+        let event = try #require(try reader.event(recordingId: recordingId))
+        try ledger.subscribe(
+            automationId: automation, filter: .recording(id: recordingId), includingReady: event)
+        let folder = try #require(try fixture.recordings.find(id: recordingId))
+        let lock = try #require(
+            try FileLock.tryAcquire(at: folder.url.appending(path: RecordingFiles.transcribeLock)))
+        #expect(try reader.claim(automationId: automation, subscriptions: ledger) == nil)
+        lock.release()
+
+        let claim = try #require(try reader.claim(automationId: automation, subscriptions: ledger))
+        let reopened = TranscriptSubscriptionStore(url: fixture.ledger)
+        func read(_ owner: UUID? = nil, id: UUID? = nil) throws -> Transcript {
+            try reader.readClaim(
+                automationId: owner ?? automation, claimId: id ?? claim.id, subscriptions: reopened)
+        }
+        #expect(try read().recordingId == recordingId)
+        #expect(throws: EarmarkError.self) { try read(UUID()) }
+
+        let redo = try #require(
+            try FileLock.tryAcquire(at: folder.url.appending(path: RecordingFiles.transcribeLock)))
+        #expect(throws: EarmarkError.busy("claimed transcript is not ready; retry the same claim")) {
+            try read()
+        }
+        redo.release()
+        try fixture.recordings.updateMeta(in: folder.url) { $0.status = .transcriptionFailed }
+        #expect(throws: EarmarkError.busy("claimed transcript is not ready; retry the same claim")) {
+            try read()
+        }
+        #expect(try reopened.inFlightClaims(automationId: automation) == [claim])
+        try fixture.recordings.updateMeta(in: folder.url) { $0.status = .transcribed }
+        #expect(try read().recordingId == recordingId)
+
+        let text = folder.url.appending(path: RecordingFiles.transcriptText)
+        try AtomicFile.write(Data("uncommitted fixture".utf8), to: text)
+        #expect(throws: EarmarkError.busy("claimed transcript is not ready; retry the same claim")) {
+            try read()
+        }
+        try fixture.write(recordingId, publication: publication, text: "new synthetic revision")
+        do {
+            _ = try read()
+            Issue.record("a newer publication was returned under an old claim")
+        } catch let error as EarmarkError {
+            #expect(error.code == "publication_changed")
+        }
+
+        #expect(
+            try reopened.settle(automationId: automation, claimId: claim.id, published: false) == .released)
+        let fresh = try #require(try reader.claim(automationId: automation, subscriptions: reopened))
+        #expect(fresh.delivery.eventId == claim.delivery.eventId)
+        #expect(try read(id: fresh.id).recordingId == recordingId)
+        #expect(
+            try reopened.settle(automationId: automation, claimId: claim.id, published: true) == .unknownClaim
+        )
+        #expect(
+            try reopened.settle(automationId: UUID(), claimId: fresh.id, published: true) == .unknownClaim)
+        #expect(
+            try reopened.settle(automationId: automation, claimId: fresh.id, published: true) == .published)
+        #expect(
+            try ledger.settle(automationId: automation, claimId: fresh.id, published: true)
+                == .alreadyPublished)
+        #expect(throws: EarmarkError.self) { try read(id: fresh.id) }
+        #expect(try reader.claim(automationId: automation, subscriptions: ledger) == nil)
+    }
+
     private struct Fixture {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "earmark-hook-test-\(UUID())", directoryHint: .isDirectory)
@@ -76,7 +149,7 @@ struct TranscriptHookDispatcherTests {
 
         func write(
             _ id: String, publication: TranscriptPublication?, occurrence: String? = nil,
-            readable: Bool = true
+            readable: Bool = true, text: String = ""
         ) throws {
             let folder = recordings.root.appending(path: "Fixture").appending(path: id)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -86,12 +159,16 @@ struct TranscriptHookDispatcherTests {
                 event: occurrence.map { EventRef(id: "fixture", externalId: $0, start: time, end: time) },
                 startedAt: time, appVersion: "fixture")
             meta.transcriptPublication = publication
+            if readable {
+                let transcript = Transcript(recordingId: id, model: "fixture", language: "en", segments: [])
+                let json = try EarmarkJSON.encoder.encode(transcript)
+                let textData = Data(text.utf8)
+                try AtomicFile.write(json, to: folder.appending(path: RecordingFiles.transcript))
+                try AtomicFile.write(textData, to: folder.appending(path: RecordingFiles.transcriptText))
+                meta.transcriptPublication?.revision = TranscriptPublication.revision(
+                    json: json, text: textData)
+            }
             try recordings.writeMeta(meta, in: folder)
-            guard readable else { return }
-            let text = Transcript(recordingId: id, model: "fixture", language: "en", segments: [])
-            try AtomicFile.write(
-                EarmarkJSON.encoder.encode(text), to: folder.appending(path: RecordingFiles.transcript))
-            try AtomicFile.write(Data(), to: folder.appending(path: RecordingFiles.transcriptText))
         }
     }
 }

@@ -153,11 +153,15 @@ struct TranscriberTests {
         #expect(engine.sampleCounts.count == 1)
         let marker = try #require(try fixture.meta.transcriptPublication)
         #expect(marker.readyAt != nil)
+        #expect(marker.revision != nil)
 
         let forced = try await run(transcriber(fixture, engine), fixture, force: true)
         #expect(forced.segments.map(\.text) == ["заново mic", "заново system"])
         #expect(engine.sampleCounts.count == 3)
-        #expect(try fixture.meta.transcriptPublication == marker)
+        let revised = try #require(try fixture.meta.transcriptPublication)
+        #expect(revised.id == marker.id)
+        #expect(revised.readyAt == marker.readyAt)
+        #expect(revised.revision != marker.revision)
     }
 
     @Test("Принудительный пересчёт старой готовой записи не включает её в новые подписки")

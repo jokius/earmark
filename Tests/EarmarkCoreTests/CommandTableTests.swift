@@ -10,7 +10,7 @@ struct CommandTableTests {
         "status", "start", "stop", "upcoming", "calendars", "calendars enable", "calendars disable",
         "recordings", "recording", "move", "merge", "transcript", "transcribe",
         "subscriptions add", "subscriptions list", "subscriptions remove", "subscriptions claim",
-        "subscriptions claims", "subscriptions settle", "subscriptions dispatch",
+        "subscriptions read-claim", "subscriptions claims", "subscriptions settle", "subscriptions dispatch",
         "model status", "model download",
         "model import",
         "config list", "config get", "config set", "config reset", "doctor", "permissions request", "mcp",

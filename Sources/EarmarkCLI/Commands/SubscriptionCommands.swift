@@ -71,9 +71,22 @@ enum SubscriptionCommands {
         }
         guard let claim else { return .null }
         return [
+            "claim_id": .string(claim.id.uuidString),
             "event_id": .string(claim.delivery.eventId.uuidString),
             "recording_id": .string(claim.delivery.recordingId),
         ]
+    }
+
+    static func readClaim(_ parsed: ParsedCommand, _ context: CLIContext) async throws(EarmarkError)
+        -> JSONValue
+    {
+        let automation = try uuid("automation", in: parsed)
+        let id = try uuid("id", in: parsed)
+        let readiness = TranscriptReadiness(recordings: try DiskCommands.recordingStore(context))
+        let transcript = try disk("cannot read claimed transcript") {
+            try readiness.readClaim(automationId: automation, claimId: id, subscriptions: .init())
+        }
+        return try DiskCommands.renderTranscript(transcript, parsed, context)
     }
 
     static func claims(_ parsed: ParsedCommand, _ context: CLIContext) async throws(EarmarkError) -> JSONValue
@@ -93,13 +106,11 @@ enum SubscriptionCommands {
         guard published != parsed.flag("unpublished") else {
             throw .invalidArguments("choose exactly one of --published and --unpublished")
         }
-        let store = TranscriptSubscriptionStore()
-        let settled = try disk("cannot settle claim") {
-            guard let claim = try store.inFlightClaims(automationId: automation).first(where: { $0.id == id })
-            else { return false }
-            return try published ? store.complete(claim) : store.releaseUnpublished(claim)
+        let result = try disk("cannot settle claim") {
+            try TranscriptSubscriptionStore().settle(
+                automationId: automation, claimId: id, published: published)
         }
-        return ["settled": .bool(settled)]
+        return ["settled": .bool(result.settled), "status": .string(result.rawValue)]
     }
 
     static func dispatch(_ parsed: ParsedCommand, _ context: CLIContext) async throws(EarmarkError)

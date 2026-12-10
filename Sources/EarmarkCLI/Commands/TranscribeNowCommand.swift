@@ -39,12 +39,13 @@ enum TranscribeNowCommand {
         case (false, .success(let client)?):
             // Модель и VAD здесь не нужны: их на этом маке может и не быть.
             (store, folder) = try find(id: id, config: config)
-            transcriber = Transcriber(store: store, config: config, server: client)
+            transcriber = Transcriber(
+                store: store, config: config, server: client, wait: remoteOnly ? .appWorker : .standard)
         case (false, .failure(let error)?):
             // Не настроен — ждём, пока настроят, а не расшифровываем здесь. Задача не захвачена.
             throw .unavailable(RemoteTranscription.waitingPrefix + error.message)
         case (false, nil) where remoteOnly:
-            throw .unavailable("remote transcription was disabled before the worker started")
+            throw .remoteWorkerModeChanged
         default:
             if case .success(let client)? = remote {
                 // Расшифровка пойдёт здесь: задача на сервере больше не нужна. До locate — и без модели

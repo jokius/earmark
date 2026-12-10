@@ -1,13 +1,15 @@
 import EarmarkCore
 import Foundation
 
-/// Сколько воркер ждёт сервер после submit: опрос раз в poll, не дольше limit, потом exit 69.
+/// Опрос сервера раз в poll после submit. Если задан limit, по истечении лимита — exit 69.
 public struct RemoteWait: Equatable, Sendable {
     public var poll: Duration
-    public var limit: Duration
+    public var limit: Duration?
     public static let standard = RemoteWait(poll: .seconds(3), limit: .seconds(30))
+    /// Очередь держит воркер до результата, пока сервер подтверждает, что задание стоит в очереди или идёт.
+    public static let appWorker = RemoteWait(poll: .seconds(3), limit: nil)
 
-    public init(poll: Duration, limit: Duration) {
+    public init(poll: Duration, limit: Duration?) {
         self.poll = poll
         self.limit = limit
     }
@@ -103,8 +105,7 @@ struct RemoteAttempt: Sendable {
     /// удалить и залить оба канала из m4a заново.
     private func prepare(_ folder: URL) async throws(EarmarkError) -> (job: RemoteJob, failure: String?) {
         let audio = folder.appending(path: RecordingFiles.audio)
-        // Сверка — по заголовку m4a, без декода: прогон, который только ждёт сервер (раз в минуту), должен
-        // стоить маку миллисекунды, а не декод многочасовой записи.
+        // Сверка по заголовку m4a: чтобы снова ждать готовую задачу сервера, декодировать звук не нужно.
         let length = try Transcriber.length(audio)
         let existing = try await call { [server, id] in try await server.job(id) }
         let fits =
@@ -221,12 +222,11 @@ struct RemoteAttempt: Sendable {
         return lengths
     }
 
-    /// Опрос раз в poll, не дольше limit; прогресс сервера — как прогресс mic. Не done за limit — exit 69:
-    /// очередь вернётся через минуту и найдёт ту же задачу. failed — засчитанная ошибка.
+    /// Прогресс сервера показываем по каналу mic. failed — засчитанная ошибка, потеря задачи — exit 69.
     private func result(
         of submitted: RemoteJob, wait: RemoteWait, progress: @escaping @Sendable (TranscribeProgress) -> Void
     ) async throws(EarmarkError) -> RemoteJob {
-        let deadline = ContinuousClock.now + wait.limit
+        let deadline = wait.limit.map { ContinuousClock.now + $0 }
         var job = submitted
         while true {
             switch job.state {
@@ -234,16 +234,21 @@ struct RemoteAttempt: Sendable {
                 return job
             case .failed:
                 throw .operationFailed("transcription failed on the server: \(job.error ?? "no details")")
+            case .receiving where deadline == nil:
+                throw .remotePending(Self.waitingPrefix + "the job returned to receiving")
             case .receiving, .queued, .running:
                 break
             }
             progress(TranscribeProgress(channel: .mic, percent: job.progress))
-            let left = deadline - ContinuousClock.now
-            guard left > .zero else {
-                throw .remotePending(Self.waitingPrefix + "\(job.state.rawValue) \(job.progress)%")
+            var pause = wait.poll
+            if let deadline {
+                let left = deadline - ContinuousClock.now
+                guard left > .zero else {
+                    throw .remotePending(Self.waitingPrefix + "\(job.state.rawValue) \(job.progress)%")
+                }
+                pause = min(pause, left)
             }
-            let pause = min(wait.poll, left)
-            try await call { try? await Task.sleep(for: pause) }
+            try await call { [pause] in try? await Task.sleep(for: pause) }
             guard let next = try await call({ [server, id] in try await server.job(id) }) else {
                 throw .remotePending(Self.waitingPrefix + "the job disappeared from the server")
             }

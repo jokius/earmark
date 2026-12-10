@@ -15,6 +15,8 @@ final class TranscriptionQueue {
     private struct Job {
         let id: String
         let force: Bool
+        /// Место явного запроса до запуска; nil для автоматического бэклога.
+        let requestIndex: Int?
         let needsLocalModel: Bool
         let folder: URL
         /// meta до запуска — для revert, если воркер убит сигналом и не вернул её сам.
@@ -281,9 +283,11 @@ final class TranscriptionQueue {
             cooldown[request.id] = now.addingTimeInterval(Self.pause)
             return
         }
-        requests.removeAll { $0.id == request.id }
+        let requestIndex = requests.firstIndex { $0.id == id }
+        if let requestIndex { requests.remove(at: requestIndex) }
         running = Job(
-            id: id, force: request.force, needsLocalModel: needsLocalModel, folder: folder.url, before: meta,
+            id: id, force: request.force, requestIndex: requestIndex, needsLocalModel: needsLocalModel,
+            folder: folder.url, before: meta,
             process: process,
             output: read(output.fileHandleForReading, id: id))
         progress = nil
@@ -324,8 +328,7 @@ final class TranscriptionQueue {
             // Вытеснение (D37): на SIGTERM воркер выходит штатно с 75 interrupted, уже вернув meta
             // (Task 22); revert — только если его убил сигнал. Cooldown не ставим.
             if reason == .uncaughtSignal { revert(job) }
-            // Явный --force не теряем: со скана задача вернулась бы обычной и оставила старые каналы.
-            if job.force { requests.insert(Request(id: id, force: true), at: 0) }
+            restoreRequest(job)
             return
         }
         let later = Date().addingTimeInterval(Self.pause)
@@ -335,14 +338,15 @@ final class TranscriptionQueue {
             remoteUnreachable = false
         case (.exit, 75):
             // Lock держит другой воркер (например, `earmark transcribe --now` руками) или воркер
-            // прервали не мы (SIGINT, SIGHUP): meta он вернул сам. Явный --force, как при вытеснении,
-            // ждёт паузу и повторяется.
+            // прервали не мы (SIGINT, SIGHUP): meta он вернул сам. Явный запрос ждёт паузу и повторяется.
             cooldown[id] = later
-            if job.force { requests.insert(Request(id: id, force: true), at: 0) }
+            restoreRequest(job)
         case (.exit, 69):
-            // Модели нет, не читается config.json или сервер расшифровки недоступен, не настроен, ещё не
-            // досчитал — environmental, попытку воркер не засчитал (D36). Пауза — на случай, если файл есть,
-            // но не грузится: иначе запуск шёл бы каждую секунду.
+            restoreRequest(job)
+            // При смене режима следующий тик заново проверит захват и готовность локальной модели.
+            if Self.workerError(lastWorkerError)?.code == EarmarkError.remoteWorkerModeChanged.code { return }
+            // Модели нет, не читается config.json, сервер недоступен или потерял задание — environmental,
+            // попытку воркер не засчитал (D36). Пауза защищает от запуска каждую секунду.
             cooldown[id] = later
             workerUnavailable(until: later)
         case (.exit, 65):
@@ -359,6 +363,17 @@ final class TranscriptionQueue {
                 "worker for \(id, privacy: .public) ended: reason \(reason.rawValue) status \(status) \(self.lastWorkerError ?? "", privacy: .public)"
             )
         }
+    }
+
+    private func restoreRequest(_ job: Job) {
+        guard let index = job.requestIndex else { return }
+        // Пока работает воркер, новые запросы только дописываются или усиливают уже ожидающие.
+        // Если поверх обычного запуска поступил --force, объединяем его с отложенным запросом.
+        var force = job.force
+        if let newer = requests.firstIndex(where: { $0.id == job.id }) {
+            force = requests.remove(at: newer).force || force
+        }
+        requests.insert(Request(id: job.id, force: force), at: index)
     }
 
     /// Вытесненный воркер убит сигналом и meta сам не вернул: SIGKILL после killGrace оставил её
@@ -385,7 +400,7 @@ final class TranscriptionQueue {
     }
 
     /// exit 69 в удалённом режиме: сервер недоступен (remote_failed) или не настроен — пауза всему бэклогу и
-    /// remote_unreachable до успешного прогона; сервер ответил, но результата ещё нет (remote_pending) —
+    /// remote_unreachable до успешного прогона; если сервер ответил, но потерял задание (remote_pending),
     /// флаг снимается, ждёт только эта запись. В локальном — нет ли модели.
     private func workerUnavailable(until later: Date) {
         guard config().remoteTranscriptionEnabled else {

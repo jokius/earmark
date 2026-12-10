@@ -430,6 +430,12 @@ extension EarmarkError {
         EarmarkError(code: "remote_failed", message: message, exitCode: .unavailable)
     }
 
+    /// App выбрала удалённый воркер, но CLI прочитал уже выключенный удалённый режим.
+    public static let remoteWorkerModeChanged = EarmarkError(
+        code: "remote_worker_mode_changed",
+        message: "remote transcription was disabled before the worker started",
+        exitCode: .unavailable)
+
     /// Сервер ответил с верным proof, но результата ещё нет (досчитывает или задача пропала): не
     /// недоступность, ждёт только эта запись.
     public static func remotePending(_ message: String) -> EarmarkError {

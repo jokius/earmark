@@ -1,0 +1,21 @@
+{
+  "images": [
+    {
+      "idiom": "mac",
+      "scale": "1x",
+      "filename": "MenuIdle-16.png"
+    },
+    {
+      "idiom": "mac",
+      "scale": "2x",
+      "filename": "MenuIdle-16@2x.png"
+    }
+  ],
+  "properties": {
+    "template-rendering-intent": "template"
+  },
+  "info": {
+    "author": "xcode",
+    "version": 1
+  }
+}

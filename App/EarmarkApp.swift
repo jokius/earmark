@@ -11,12 +11,15 @@ struct EarmarkApp: App {
         MenuBarExtra {
             MenuContent(model: delegate.model)
         } label: {
-            // В статус-айтем из лейбла доходят только Image и Text. Template-«ухо» само
-            // подстраивается под светлую и тёмную строку меню, красный значок — см. MenuIcon.
             if delegate.model.showsRecordingIcon {
                 Image(nsImage: MenuIcon.recording)
+                    .accessibilityLabel("Earmark is recording")
+            } else if let idle = NSImage(named: "MenuIdle") {
+                Image(nsImage: idle)
+                    .accessibilityLabel("Earmark")
             } else {
                 Image(systemName: "ear")
+                    .accessibilityLabel("Earmark")
             }
         }
 
@@ -31,6 +34,19 @@ struct EarmarkApp: App {
 /// 27.0.1). Цвет переживает только NSImage с isTemplate = false.
 enum MenuIcon {
     @MainActor static let recording: NSImage = {
+        if let glyph = NSImage(named: "MenuRecording") {
+            // Рисуем в масштабе экрана, сохраняя прозрачность обеих версий глифа.
+            let image = NSImage(size: glyph.size, flipped: false) { rect in
+                glyph.draw(in: rect)
+                NSColor.systemRed.setFill()
+                rect.fill(using: .sourceIn)
+                return true
+            }
+            image.isTemplate = false
+            image.accessibilityDescription = "Earmark is recording"
+            return image
+        }
+
         let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
             .applying(NSImage.SymbolConfiguration(paletteColors: [.systemRed]))
         let image =

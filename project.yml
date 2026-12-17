@@ -68,6 +68,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.konayre.earmark
         PRODUCT_NAME: Earmark
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: App/Earmark.entitlements
     info:
       path: App/Info.plist

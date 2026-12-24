@@ -40,8 +40,8 @@ final class RecordingSession {
     /// Записи от стопа до onFinalized/onDiscarded/onFinalizeFailed. Сведение пишет meta.json и снимает
     /// manifest ещё в фоне, до прыжка на main actor: в этом зазоре скан очереди видит обычную
     /// recorded-запись и начал бы расшифровывать её раньше ответа о проекте, а move и склейка упёрлись
-    /// бы в папку, которую ещё сводят.
-    @ObservationIgnored private(set) var finalizing: Set<String> = []
+    /// бы в папку, которую ещё сводят. Наблюдаемое: по нему значок показывает сохранение.
+    private(set) var finalizing: Set<String> = []
 
     /// Уровни каналов для CallActivityMonitor: он читает их со своей очереди, без main actor.
     /// Рекордеры отдают 0, пока не пишут, поэтому при простое здесь (0, 0).
@@ -54,7 +54,7 @@ final class RecordingSession {
     private let config: () -> Config
     private let mic: MicRecorder
     private let system: SystemAudioRecorder
-    /// Единственное наблюдаемое состояние: меню перерисовывается, когда запись началась или кончилась.
+    /// Наблюдаемое: меню перерисовывается, когда запись началась или кончилась.
     private var active: Active?
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
 
@@ -192,12 +192,18 @@ final class RecordingSession {
         let micStart = mic.startHostTime
         let systemStart = system.startHostTime
         closeCapture(finished)
-        let offset = Self.micOffsetMs(mic: micStart, system: systemStart)
+        return finalize(
+            folder: finished.folder, manifest: finished.manifest,
+            micOffsetMs: Self.micOffsetMs(mic: micStart, system: systemStart),
+            callApps: finished.tracker.callAppsSeen, reason: reason)
+    }
+
+    /// Шаг 2 стопа: CAF в папке уже закрыты. Отдельно от stopNow — тестам не нужен захват.
+    func finalize(
+        folder: URL, manifest: RecordingManifest, micOffsetMs: Int, callApps: [String], reason: StopReason
+    ) -> Task<RecordingMeta?, any Error> {
         let config = config()
         let store = store()
-        let folder = finished.folder
-        let manifest = finished.manifest
-        let callApps = finished.tracker.callAppsSeen
         let endedAt = Date()
         finalizing.insert(manifest.id)
         onStopped?(manifest, endedAt)
@@ -205,7 +211,7 @@ final class RecordingSession {
             let result = Result { () throws -> RecordingMeta? in
                 try RecordingFinalizer.finalize(
                     folder: folder, manifest: manifest, stopReason: reason, endedAt: endedAt,
-                    micOffsetMs: offset, callApps: callApps, keepRawTracks: config.keepRawTracks,
+                    micOffsetMs: micOffsetMs, callApps: callApps, keepRawTracks: config.keepRawTracks,
                     stop: config.stop, store: store)
             }
             await self?.finalized(result, folder: folder, id: manifest.id, reason: reason)
@@ -307,20 +313,15 @@ final class RecordingSession {
             // manifest остался — recoverInterrupted доделает при следующем старте.
             Self.log.error("finalization of \(id, privacy: .public) failed: \(error, privacy: .public)")
             onFinalizeFailed?(id)
+            // Здесь, а не у вызывающих: меню и IPC ошибку стопа не показывают.
+            onWarning?("finalize_failed:\(error.localizedDescription)")
         }
     }
 
     /// Стоп по стоп-правилу или сну: захват закрывается сейчас же — до сна обязательно, — а сведение
     /// дорабатывает в фоне.
     private func stopInBackground(reason: StopReason) {
-        guard let finishing = stopNow(reason: reason) else { return }
-        Task {
-            do {
-                _ = try await finishing.value
-            } catch {
-                onWarning?("finalize_failed:\(error.localizedDescription)")
-            }
-        }
+        _ = stopNow(reason: reason)
     }
 
     private func closeForQuit() {

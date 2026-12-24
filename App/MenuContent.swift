@@ -16,6 +16,7 @@ struct MenuContent: View {
         }
         Divider()
         Text(Self.statusLine(model.snapshot))
+        if model.isSaving { Text("Saving recording…") }
         if let next = model.snapshot.next {
             Text("Next: \(next.start.formatted(date: .omitted, time: .shortened)) \(next.title)")
         }

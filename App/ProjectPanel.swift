@@ -14,9 +14,9 @@ struct ProjectQuestion: Equatable {
     let calendar: CalendarRef?
     /// Запись, к которой можно приклеить эту («Attach to previous»); nil — кнопки нет.
     var mergeTarget: RecordingMeta?
-    /// Выбор, который ждёт конца сведения или применяется прямо сейчас («Saving…»).
+    /// Выбор, который ждёт конца сведения или применяется прямо сейчас: панели в это время нет.
     var pending: ProjectAnswer?
-    /// Почему не вышло: красный текст, кнопки снова активны.
+    /// Почему не вышло: панель возвращается с красным текстом.
     var error: String?
 }
 
@@ -79,21 +79,12 @@ final class ProjectPanels: NSObject, NSWindowDelegate {
         panels.removeValue(forKey: id)?.panel.close()
     }
 
-    /// Пока выбор сохраняется, крестик погашен: ответ уже дан, и закрытие его не отменяет.
-    func setSaving(_ id: String, _ saving: Bool) {
-        panels[id]?.panel.standardWindowButton(.closeButton)?.isEnabled = !saving
-    }
-
     /// Крестик — оставить запись, где лежит. Программный close() сюда не заходит.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        guard let id = panels.first(where: { $0.value.panel === sender })?.key,
-            let entry = panels.removeValue(forKey: id)
-        else { return true }
+        guard let id = panels.first(where: { $0.value.panel === sender })?.key else { return true }
         // Без записи в panels close(id) из модели — no-op: окно закроет сам крестик.
-        guard model?.closeProjectQuestion(id: id) ?? true else {
-            panels[id] = entry
-            return false
-        }
+        panels[id] = nil
+        model?.closeProjectQuestion(id: id)
         return true
     }
 }
@@ -104,7 +95,7 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
 }
 
 private struct ProjectQuestionView: View {
-    /// Снимок на момент стопа; живое состояние (ожидание, ошибка) — в model.projectQuestions.
+    /// Снимок на момент показа; живое состояние (ошибка, цель склейки) — в model.projectQuestions.
     let question: ProjectQuestion
     /// Включённые календари в порядке config.calendars; на кнопке — имя папки, как на диске.
     let calendars: [CalendarListItem]
@@ -117,21 +108,20 @@ private struct ProjectQuestionView: View {
             Text(summary).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(calendars, id: \.id) { calendar in
-                    choice(calendar.folder, .move(calendar.id), live: live)
+                    choice(calendar.folder, .move(calendar.id))
                 }
-                choice("Manual", .move(nil), live: live)
+                choice("Manual", .move(nil))
                 // Внизу и отдельно: склейку не отменить.
                 if let target = live.mergeTarget {
                     Divider().padding(.vertical, 4)
-                    choice("Attach to previous", .merge, live: live)
+                    choice("Attach to previous", .merge)
                     Text(caption(target)).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                 }
             }
-            .disabled(live.pending != nil)
             // Панель остаётся: можно выбрать другое или закрыть.
             if let error = live.error { Text(error).font(.caption).foregroundStyle(.red) }
-            Text(live.pending == nil ? "Close to keep the highlighted choice." : "Saving…")
+            Text("Close to keep the highlighted choice.")
                 .font(.caption).foregroundStyle(.secondary)
         }
         .padding(16)
@@ -139,10 +129,10 @@ private struct ProjectQuestionView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Выделена кнопка с галочкой: выбор, который сейчас сохраняется, иначе текущее положение записи.
+    /// Выделена кнопка с галочкой: текущее положение записи.
     /// Остальные места — пустой кружок. Склейка — действие, а не место: у неё своя иконка.
-    private func choice(_ title: String, _ answer: ProjectAnswer, live: ProjectQuestion) -> some View {
-        let highlighted = live.pending.map { $0 == answer } ?? (answer == .move(question.calendar?.id))
+    private func choice(_ title: String, _ answer: ProjectAnswer) -> some View {
+        let highlighted = answer == .move(question.calendar?.id)
         let icon =
             answer == .merge ? "arrow.uturn.backward" : highlighted ? "checkmark.circle.fill" : "circle"
         return Button {
@@ -175,27 +165,14 @@ private struct ChoiceButtonStyle: ButtonStyle {
     let highlighted: Bool
 
     func makeBody(configuration: Configuration) -> some View {
-        Face(configuration: configuration, highlighted: highlighted)
-    }
-
-    /// isEnabled (кнопки гаснут на «Saving…») из окружения читает только вьюха, не сам стиль.
-    private struct Face: View {
-        let configuration: ButtonStyleConfiguration
-        let highlighted: Bool
-        @Environment(\.isEnabled) private var isEnabled
-
-        var body: some View {
-            configuration.label
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-                .padding(.horizontal, 10)
-                .foregroundStyle(highlighted ? Color.white : Color.primary)
-                .background(
-                    highlighted
-                        ? Color.accentColor : Color.secondary.opacity(configuration.isPressed ? 0.3 : 0.15),
-                    in: RoundedRectangle(cornerRadius: 8)
-                )
-                .opacity(isEnabled ? 1 : 0.5)
-        }
+        configuration.label
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
+            .foregroundStyle(highlighted ? Color.white : Color.primary)
+            .background(
+                highlighted
+                    ? Color.accentColor : Color.secondary.opacity(configuration.isPressed ? 0.3 : 0.15),
+                in: RoundedRectangle(cornerRadius: 8))
     }
 }

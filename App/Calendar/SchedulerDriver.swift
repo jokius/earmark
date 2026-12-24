@@ -35,7 +35,7 @@ final class SchedulerDriver {
     private var sleepObservers: [any NSObjectProtocol] = []
     private var monitor: CallActivityMonitor?
     private let logger = Logger(subsystem: EarmarkPaths.bundleID, category: "scheduler")
-    /// `start_failed:…` и `finalize_failed:…` для status.warnings — тот же канал, что у сеанса.
+    /// `start_failed:…` для status.warnings — тот же канал, что у сеанса.
     var onWarning: ((String) -> Void)?
 
     init(
@@ -106,7 +106,8 @@ final class SchedulerDriver {
             callApps: callApps(now: now),
             current: current.map {
                 ActiveRecording(
-                    trigger: $0.trigger, key: eventKeys[$0.id], startedAt: $0.startedAt, callApp: $0.callApps.first)
+                    trigger: $0.trigger, key: eventKeys[$0.id], startedAt: $0.startedAt,
+                    callApp: $0.callApps.first)
             })
         switch decision {
         case .none:
@@ -120,12 +121,8 @@ final class SchedulerDriver {
             // так что поздний onFinalized A только уберёт A из eventKeys.
             let finishing = session.stopNow(reason: .nextEvent)
             startRecording(meeting, now: now)
-            do {
-                _ = try await finishing?.value
-            } catch {
-                // Уже после старта B: его onStarted предупреждение не сотрёт.
-                onWarning?("finalize_failed:\(error.localizedDescription)")
-            }
+            // Сбой сведения показывает сам сеанс.
+            _ = await finishing?.result
         }
     }
 

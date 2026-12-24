@@ -28,14 +28,15 @@ final class AppModel {
         store: { [weak self] in RecordingStore(root: (self?.config ?? Config()).recordingsDir) },
         config: { [weak self] in self?.config ?? Config() })
     /// Предупреждения записи (`capture_failed:…`, `far_end_digital_silence`, `start_failed:…`,
-    /// `finalize_failed:…`) — в status.warnings. Сбрасываются на каждом старте записи.
+    /// `finalize_failed:…`) — в status.warnings. Сбрасываются на каждом старте записи, кроме
+    /// `finalize_failed:…`: такую запись доделает только перезапуск app, до него о ней и напоминаем.
     private(set) var recordingWarnings: [String] = []
     /// Открытые вопросы «какой проект?» по ручным записям, по порядку остановки. Очередь не берёт из
     /// бэклога ни эти записи, ни их кандидатов на склейку. Только в памяти: после перезапуска запись
     /// просто расшифруется там, где лежит.
     private(set) var projectQuestions: [ProjectQuestion] = []
     /// Записи, которые сейчас склеиваются: очередь их не берёт, move и вторая склейка — busy.
-    @ObservationIgnored private var merging: Set<String> = []
+    private var merging: Set<String> = []
     /// Звук идущих и только что остановленных записей на сервер расшифровки, по id записи. Остановленная
     /// здесь, пока стрим досылает хвост: очередь её не берёт.
     @ObservationIgnored private var streams: [String: LiveStream] = [:]
@@ -43,14 +44,45 @@ final class AppModel {
 
     var isRecording: Bool { session.isRecording }
 
+    /// Звук записи сводится или склеивается в фоне — для значка и меню.
+    var isSaving: Bool { !session.finalizing.isEmpty || !merging.isEmpty }
+
+    /// Сведение упало, звук ждёт перезапуска в сырых дорожках — значок с восклицательным знаком.
+    var savingFailed: Bool { recordingWarnings.contains(where: Self.isFinalizeFailure) }
+
+    private static func isFinalizeFailure(_ warning: String) -> Bool { warning.hasPrefix("finalize_failed:") }
+
     /// Запись. Зовётся из start(): AppDelegate зовёт его только после проверки TestEnvironment, так что
     /// под тестами ни захвата, ни восстановления нет. Монитор созвона держит SchedulerDriver (D28).
     func startRecordingServices() {
         session.onStarted = { [weak self] in
-            self?.recordingWarnings = []
+            self?.resetRecordingWarnings()
             self?.startStream()
         }
         session.onWarning = { [weak self] in self?.addRecordingWarning($0) }
+        // Колбэки сеанса — только здесь (D33). Вопрос о проекте открывается при стопе, не дожидаясь
+        // сведения; ответ, данный раньше конца сведения, применяется после него. onFinalized один на
+        // троих: re-arm смотрит причину стопа, отложенный ответ кладёт запись на место, очередь ставит
+        // её в работу.
+        session.onStopped = { [weak self] manifest, endedAt in
+            self?.finishStream(manifest, endedAt: endedAt)
+            self?.recordingStopped(manifest, endedAt: endedAt)
+        }
+        session.onFinalized = { [weak self] _, meta in
+            self?.scheduler?.recordingFinalized(meta)
+            self?.applyProjectAnswers()
+            self?.queue?.requestScan()
+        }
+        session.onDiscarded = { [weak self] id, reason in
+            self?.scheduler?.recordingDiscarded(id: id, reason: reason)
+            self?.recordingGone(id)
+            self?.deleteRemoteJob(id)
+        }
+        session.onFinalizeFailed = { [weak self] id in self?.recordingGone(id) }
+    }
+
+    private func resetRecordingWarnings() {
+        recordingWarnings.removeAll { !Self.isFinalizeFailure($0) }
     }
 
     /// Канал предупреждений записи один на сеанс и календарь; повтор того же текста не дублируется.
@@ -69,12 +101,12 @@ final class AppModel {
         let request = RecordingSession.StartRequest(
             trigger: .manual, title: title ?? meeting?.title ?? RecordingFiles.manualTitle, meeting: meeting,
             calendarFolder: meeting.flatMap { scheduler?.folderName(for: $0.calendar) })
-        recordingWarnings = []
+        resetRecordingWarnings()
         let info: CurrentRecordingInfo
         do throws(EarmarkError) {
             info = try session.start(request)
         } catch {
-            recordingWarnings = ["start_failed:\(error.message)"]
+            addRecordingWarning("start_failed:\(error.message)")
             throw error
         }
         if let meeting { scheduler?.attachManual(recordingId: info.id, to: meeting) }
@@ -132,7 +164,7 @@ final class AppModel {
         startRecordingServices()
         let scheduler = SchedulerDriver(
             calendar: calendarService, session: session, config: { [weak self] in self?.config ?? Config() })
-        // Отказ авто-старта и сбой сведения A при переключении (next_event) иначе видны только в логе.
+        // Отказ авто-старта иначе виден только в логе.
         scheduler.onWarning = { [weak self] in self?.addRecordingWarning($0) }
         self.scheduler = scheduler
         // onChange у сервиса один: подписчиков раздаёт модель, а не тот, кто подписался последним.
@@ -157,25 +189,6 @@ final class AppModel {
             provisioner: provisioner, worker: Self.cliExecutable)
         self.queue = queue
         provisioner.onReady = { [weak queue] in queue?.requestScan() }
-        // Колбэки сеанса — только здесь (D33). Вопрос о проекте открывается при стопе, не дожидаясь
-        // сведения; ответ, данный раньше конца сведения, применяется после него. onFinalized один на
-        // троих: re-arm смотрит причину стопа, отложенный ответ кладёт запись на место, очередь ставит
-        // её в работу.
-        session.onStopped = { [weak self] manifest, endedAt in
-            self?.finishStream(manifest, endedAt: endedAt)
-            self?.recordingStopped(manifest, endedAt: endedAt)
-        }
-        session.onFinalized = { [weak self, weak scheduler, weak queue] _, meta in
-            scheduler?.recordingFinalized(meta)
-            self?.applyProjectAnswers()
-            queue?.requestScan()
-        }
-        session.onDiscarded = { [weak self, weak scheduler] id, reason in
-            scheduler?.recordingDiscarded(id: id, reason: reason)
-            self?.recordingGone(id)
-            self?.deleteRemoteJob(id)
-        }
-        session.onFinalizeFailed = { [weak self] id in self?.recordingGone(id) }
         // Восстановленные при старте записи уходят в очередь, как только сведены (§4.3, D33).
         Task { [weak self, weak queue] in
             await self?.session.recoverInterrupted()
@@ -300,8 +313,8 @@ final class AppModel {
         return config.calendars.compactMap { id in all.first { $0.id == id } }
     }
 
-    /// Ответ с панели. Выбор того, где запись уже лежит, просто снимает вопрос. Остальное применяется,
-    /// когда запись (и цель склейки) сведена; до тех пор кнопки гаснут, а панель пишет «Saving…».
+    /// Ответ с панели закрывает её сразу. Выбор того, где запись уже лежит, просто снимает вопрос.
+    /// Остальное применяется, когда запись (и цель склейки) сведена; до тех пор вопрос живёт без панели.
     func answerProject(id: String, _ answer: ProjectAnswer) {
         guard let question = projectQuestions.first(where: { $0.id == id }), question.pending == nil else {
             return
@@ -314,11 +327,9 @@ final class AppModel {
         applyProjectAnswers()
     }
 
-    /// Крестик панели: запись остаётся, где лежит. false — выбор уже сохраняется, закрывать нельзя.
-    func closeProjectQuestion(id: String) -> Bool {
-        guard projectQuestions.first(where: { $0.id == id })?.pending == nil else { return false }
+    /// Крестик панели: запись остаётся, где лежит.
+    func closeProjectQuestion(id: String) {
         stopAwaitingProject(id)
-        return true
     }
 
     /// Отложенные ответы, чьи записи больше не сводятся. Зовётся после ответа и после каждого конца
@@ -354,7 +365,12 @@ final class AppModel {
         guard let index = projectQuestions.firstIndex(where: { $0.id == id }) else { return }
         projectQuestions[index].pending = pending
         projectQuestions[index].error = error
-        projectPanels.setSaving(id, pending != nil)
+        // Ждать нечего — панель не нужна. Не вышло — возвращаем её с ошибкой: выбор надо сделать заново.
+        if pending != nil {
+            projectPanels.close(id)
+        } else {
+            projectPanels.show(projectQuestions[index], calendars: projectCalendars())
+        }
     }
 
     /// Запись отброшена при сведении или сведение упало: вопрос и отложенный выбор забываются.
@@ -450,7 +466,7 @@ final class AppModel {
         }
     }
 
-    /// Ответы, отложенные, пока id и target склеивались, применяются здесь же: иначе «Saving…» навсегда.
+    /// Ответы, отложенные, пока id и target склеивались, применяются здесь же: больше их никто не применит.
     private func mergeFinished(
         _ id: String, into target: String, _ result: Result<RecordingFolder, EarmarkError>
     ) {

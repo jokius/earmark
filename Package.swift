@@ -44,12 +44,12 @@ let package = Package(
             name: "EarmarkAudioTests", dependencies: ["EarmarkAudio", "EarmarkCore", "earmark-crash-helper"]),
         .testTarget(name: "EarmarkTranscriptionTests", dependencies: ["EarmarkTranscription"]),
         .testTarget(name: "EarmarkCLITests", dependencies: ["EarmarkCLI"]),
-        // Рекордер микрофона — код app (железо), но его очередь проверяется и без железа: те же исходники
-        // собираем здесь только для тестов. Продукта нет: app компилирует их сам из App/Capture.
+        // Код app (железо, панели), но очередь микрофона и путь от стопа до конца сведения проверяются и
+        // без железа: те же исходники собираем здесь только для тестов. Продукта нет: app компилирует
+        // их сам. EarmarkApp.swift — это @main, ему здесь не место.
         .target(
-            name: "EarmarkCapture", dependencies: ["EarmarkCore", "EarmarkAudio"], path: "App/Capture",
-            exclude: ["CallActivityMonitor.swift", "RecordingSession.swift", "SystemAudioRecorder.swift"],
-            sources: ["MicRecorder.swift", "MicDiagnostics.swift", "AudioProcessList.swift"]),
+            name: "EarmarkCapture", dependencies: ["EarmarkCore", "EarmarkAudio"], path: "App",
+            exclude: ["EarmarkApp.swift", "Assets.xcassets", "Info.plist", "Earmark.entitlements"]),
         .testTarget(name: "EarmarkCaptureTests", dependencies: ["EarmarkCapture", "EarmarkAudio"]),
     ],
     swiftLanguageModes: [.v6]

@@ -138,8 +138,10 @@ and closing the window keeps it there. Pick a calendar and the recording moves i
 folder, gets tagged with it and is transcribed in that calendar's languages; a recording that came
 from an event is renamed to "Manual recording" and loses the event. **Attach to previous** appends
 the audio to the previous recording as if it had never been stopped, and the whole call is
-transcribed again; this cannot be undone. The window does not take focus from your call, and
-transcription waits for the answer. From the CLI: `earmark move <id> --calendar <id>`,
+transcribed again; this cannot be undone. The window does not take focus from your call, closes
+as soon as you choose, and transcription waits for the answer. While the audio is being saved, the menu
+bar icon shows two circling arrows; a warning triangle means that saving failed: the raw audio is still
+on disk, and restarting Earmark retries. From the CLI: `earmark move <id> --calendar <id>`,
 `earmark move <id> --manual` or `earmark merge <id>`.
 
 ## CLI

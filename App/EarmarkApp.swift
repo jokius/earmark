@@ -14,6 +14,13 @@ struct EarmarkApp: App {
             if delegate.model.showsRecordingIcon {
                 Image(nsImage: MenuIcon.recording)
                     .accessibilityLabel("Earmark is recording")
+            } else if delegate.model.isSaving {
+                // Неподвижный символ: Reduce Motion соблюдён сам собой.
+                Image(systemName: "arrow.triangle.2.circlepath")
+                    .accessibilityLabel("Earmark is saving a recording")
+            } else if delegate.model.savingFailed {
+                Image(systemName: "exclamationmark.triangle")
+                    .accessibilityLabel("Earmark could not save a recording")
             } else if let idle = NSImage(named: "MenuIdle") {
                 Image(nsImage: idle)
                     .accessibilityLabel("Earmark")

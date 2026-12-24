@@ -44,7 +44,8 @@ struct OpenAppEnvironmentTests {
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
             .write(to: app.appendingPathComponent("Contents/Info.plist"))
         // Через .tmp и mv: тест не прочитает файл, записанный наполовину.
-        let script = "#!/bin/sh\n/usr/bin/env > '\(output.path).tmp' && mv '\(output.path).tmp' '\(output.path)'\n"
+        let partial = "\(output.path).tmp"
+        let script = "#!/bin/sh\n/usr/bin/env > '\(partial)' && mv '\(partial)' '\(output.path)'\n"
         try script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         return app

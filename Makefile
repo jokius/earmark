@@ -14,6 +14,10 @@ SHELL     := /bin/bash
 -include signing.local
 SIGN_ARGS  = $(if $(DEVELOPMENT_TEAM),CODE_SIGN_IDENTITY="$(or $(CODE_SIGN_IDENTITY),Apple Development)" DEVELOPMENT_TEAM="$(DEVELOPMENT_TEAM)" $(if $(CODE_SIGN_STYLE),CODE_SIGN_STYLE="$(CODE_SIGN_STYLE)",) ENABLE_HARDENED_RUNTIME=YES,)
 
+# MIC_DIAGNOSTICS = 1 в signing.local — в app вкомпилированы счётчики микрофона (категория журнала
+# mic-diagnostics). Там, а не в командной строке: иначе следующая же установка молча их теряет.
+MIC_FLAGS  = $(if $(MIC_DIAGNOSTICS),OTHER_SWIFT_FLAGS='$$(inherited) -D EARMARK_MIC_DIAGNOSTICS',)
+
 PROJECT   := Earmark.xcodeproj
 SCHEME    := Earmark
 CONFIG    ?= Debug
@@ -38,7 +42,7 @@ gen:
 
 build: gen
 	xcodebuild -project $(PROJECT) -scheme $(SCHEME) -configuration $(CONFIG) -destination '$(DEST)' \
-	  -derivedDataPath $(DERIVED) -quiet $(SIGN_ARGS) build
+	  -derivedDataPath $(DERIVED) -quiet $(SIGN_ARGS) $(MIC_FLAGS) build
 
 release:
 	$(MAKE) build CONFIG=Release

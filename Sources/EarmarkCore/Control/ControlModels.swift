@@ -12,7 +12,7 @@ public struct StatusData: Codable, Equatable, Sendable {
     public var queue: QueueInfo?
     public var permissions: PermissionsInfo?
     public var model: ModelStatusInfo?
-    public var warnings: [String]  // "stale_calendars:<id,…>", "far_end_digital_silence", "model_missing", …
+    public var warnings: [String]  // "stale_calendars:<id,…>", "far_end_digital_silence", "mic_silent", …
 
     public init(
         appRunning: Bool, appVersion: String? = nil, state: String, recording: CurrentRecordingInfo? = nil,

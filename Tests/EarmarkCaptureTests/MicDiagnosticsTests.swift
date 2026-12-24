@@ -159,7 +159,7 @@ struct MicDiagnosticsTests {
         let events = Mutex<[String]>([])
         let pending = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
-        let control = MicRecorder().control
+        let control = DispatchQueue(label: "stuck")
         let run = MicDiagnosticSession(id: 12) { line in
             events.withLock { $0.append(line) }
             if line.contains("phase=setup_pending") { pending.signal() }

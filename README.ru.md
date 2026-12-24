@@ -380,6 +380,9 @@ Skill и инструкции MCP-сервера требуют от агент�
 
   Так же работают `tccutil reset Microphone com.konayre.earmark` и
   `tccutil reset Calendar com.konayre.earmark`.
+- **Значок в строке меню — красный перечёркнутый микрофон** или в `earmark status` есть
+  `mic_silent`: микрофон 10 секунд отдаёт одни цифровые нули. Запись идёт, а замолчавший микрофон
+  earmark открывает заново; проверьте, что он подключён и не выключен на самом устройстве.
 - **Права спрашиваются после каждой сборки**: сборка подписана ad-hoc, настройте `signing.local`.
 - **`app_not_running`**: Earmark.app нет в `/Applications` или он не стартовал. `make install`,
   потом `open -b com.konayre.earmark`.

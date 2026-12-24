@@ -239,7 +239,7 @@ final class AppModel {
             data.state = "recording"
             data.recording = current
         }
-        data.warnings += recordingWarnings
+        data.warnings += session.isMicSilent ? recordingWarnings + ["mic_silent"] : recordingWarnings
         data.permissions = permissions.current()
         data.next = scheduler?.next
         if let stale = scheduler?.staleCalendarIDs, !stale.isEmpty {

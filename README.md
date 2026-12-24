@@ -388,6 +388,10 @@ captures everything your Mac plays except earmark itself — notification sounds
 
   The same works for `tccutil reset Microphone com.konayre.earmark` and
   `tccutil reset Calendar com.konayre.earmark`.
+- **The menu bar icon is a red crossed-out microphone**, or `mic_silent` shows up in
+  `earmark status`: the microphone has given nothing but digital zeros for 10 seconds. The recording
+  goes on, and earmark keeps reopening a microphone that stopped responding; check that it is
+  connected and not muted on the device itself.
 - **Permissions are asked again after every build**: the build is ad-hoc signed; set up
   `signing.local`.
 - **`app_not_running`**: Earmark.app is not in `/Applications` or failed to start. Run

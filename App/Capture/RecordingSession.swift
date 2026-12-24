@@ -22,6 +22,9 @@ final class RecordingSession {
     /// 5 минут ровных нулей на канале собеседников при идущем созвоне: неавторизованный tap или баг
     /// нулевых буферов. От немого созвона не отличить — поэтому только предупреждение.
     static let digitalSilenceWarning: TimeInterval = 5 * 60
+    /// Столько ровных нулей на канале микрофона — он пропал. Живой микрофон шумит: в 70 записях за декабрь 2026
+    /// таких пауз длиннее 10 с посреди записи не было, были только потери.
+    static let micSilenceWarning: TimeInterval = 10
 
     private static let log = Logger(subsystem: EarmarkPaths.bundleID, category: "session")
 
@@ -67,6 +70,7 @@ final class RecordingSession {
         var tracker: ActivityTracker
         var callActive = false
         var warnedDigitalSilence = false
+        var micSilent = false
     }
 
     init(store: @escaping () -> RecordingStore, config: @escaping () -> Config) {
@@ -104,6 +108,9 @@ final class RecordingSession {
 
     /// Пишет ли что-то прямо сейчас — для значка и `status`.
     var isRecording: Bool { active != nil }
+
+    /// Микрофон сейчас не пишется: значок и status говорят об этом, пока созвон ещё идёт.
+    var isMicSilent: Bool { active?.micSilent ?? false }
 
     var current: CurrentRecordingInfo? { active.map(Self.info) }
 
@@ -163,6 +170,7 @@ final class RecordingSession {
             failures.append("mic: \(error.message)")
         }
         if failures.count == 2 {
+            mic.stop()  // после ошибки он ещё пробует подняться
             try? micWriter.close()
             try? systemWriter.close()
             try? FileManager.default.removeItem(at: folder)
@@ -176,7 +184,8 @@ final class RecordingSession {
             folder: folder, manifest: manifest, micWriter: micWriter, systemWriter: systemWriter,
             activity: activity, tracker: ActivityTracker(startedAt: now))
         active = recording
-        Self.log.info("recording \(manifest.id, privacy: .public) started: \(folder.path, privacy: .public)")
+        // Без папки: в ней название встречи, а notice остаётся в журнале на диске.
+        Self.log.notice("recording \(manifest.id, privacy: .public) started")
         // Сначала onStarted — он сбрасывает предупреждения прошлой записи, — потом предупреждения этой.
         onStarted?()
         for failure in failures { onWarning?("capture_failed:\(failure)") }
@@ -241,6 +250,13 @@ final class RecordingSession {
             recording.warnedDigitalSilence = true
             onWarning?("far_end_digital_silence")
         }
+        let silentFor = recording.tracker.micSilentSince.map { sample.now.timeIntervalSince($0) } ?? 0
+        let micSilent = silentFor >= Self.micSilenceWarning
+        if micSilent != recording.micSilent {
+            recording.micSilent = micSilent
+            let state = micSilent ? "silent" : "back"
+            Self.log.warning("the microphone is \(state, privacy: .public)")
+        }
         active = recording
         let manifest = recording.manifest
         // Ручную запись StopRules останавливает только по max_duration — отдельной ветки здесь не нужно.
@@ -304,10 +320,12 @@ final class RecordingSession {
         finalizing.remove(id)
         switch result {
         case .success(let meta?):
-            Self.log.info("recording \(id, privacy: .public) finalized: \(reason.rawValue, privacy: .public)")
+            Self.log.notice(
+                "recording \(id, privacy: .public) finalized: \(reason.rawValue, privacy: .public)")
             onFinalized?(folder, meta)
         case .success(nil):
-            Self.log.info("recording \(id, privacy: .public) discarded: \(reason.rawValue, privacy: .public)")
+            Self.log.notice(
+                "recording \(id, privacy: .public) discarded: \(reason.rawValue, privacy: .public)")
             onDiscarded?(id, reason)
         case .failure(let error):
             // manifest остался — recoverInterrupted доделает при следующем старте.

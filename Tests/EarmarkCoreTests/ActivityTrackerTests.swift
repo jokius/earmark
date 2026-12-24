@@ -156,4 +156,19 @@ struct ActivityTrackerTests {
             #expect(tracker.digitalSilenceSince == expected)
         }
     }
+
+    @Test("микрофон пропал — ровно ноль, с созвоном или без; любой шум снимает")
+    func micSilence() {
+        var tracker = ActivityTracker(startedAt: start)
+        let script: [(ActivitySample, Date?)] = [
+            (sample(1, call: false, mic: 0), time(1)),
+            (sample(2, call: true, mic: 0), time(1)),
+            (sample(3, call: true, mic: quiet), nil),
+            (sample(4, call: true, mic: 0), time(4)),
+        ]
+        for (input, expected) in script {
+            tracker.ingest(input)
+            #expect(tracker.micSilentSince == expected)
+        }
+    }
 }

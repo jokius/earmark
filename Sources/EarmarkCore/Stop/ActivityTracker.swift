@@ -67,6 +67,8 @@ public struct ActivityTracker: Sendable {
     /// неавторизованный tap и баг нулевых буферов; отличить их от немого созвона нельзя, поэтому
     /// это только предупреждение far_end_digital_silence в status, а не причина стопа.
     public private(set) var digitalSilenceSince: Date?
+    /// С какого момента канал микрофона отдаёт ровно нули: он пропал. Созвон не нужен — микрофон пишется всегда.
+    public private(set) var micSilentSince: Date?
 
     public init(startedAt: Date) {
         signals = StopSignals(now: startedAt, callEverSeen: false, callActive: false)
@@ -95,6 +97,8 @@ public struct ActivityTracker: Sendable {
         signals.bothQuietSince = bothQuiet ? (signals.bothQuietSince ?? now) : nil
         let digitalSilence = sample.callActive && sample.systemRMS == 0
         digitalSilenceSince = digitalSilence ? (digitalSilenceSince ?? now) : nil
+
+        micSilentSince = sample.micRMS == 0 ? (micSilentSince ?? now) : nil
 
         for app in sample.callApps where !callAppsSeen.contains(app) {
             callAppsSeen.append(app)

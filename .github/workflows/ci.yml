@@ -41,8 +41,9 @@ jobs:
         run: make lint
 
       # Только пакетные тесты: TCC, модель whisper и звуковое железо в CI недоступны (§11).
+      # По одному: на трёх ядрах раннера параллельные сетевые тесты не укладывались в свои таймауты.
       - name: Тесты
-        run: make test
+        run: swift test --no-parallel
 
       # Без signing.local: ad-hoc и без Hardened Runtime. Ловит поломку project.yml —
       # CLI должен лечь в Contents/Helpers, whisper.framework — в Contents/Frameworks.

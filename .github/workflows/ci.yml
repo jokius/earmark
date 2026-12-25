@@ -20,6 +20,7 @@ jobs:
     # Образ xcode-27 (macOS 27 + Xcode 27, preview): пакету нужен Swift 6.4 (swift-tools-version 6.4)
     # и SDK 27 — в нём AVAudioFile и AVAudioFormat перестали быть Sendable, ловим это здесь.
     runs-on: xcode-27
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -41,9 +42,12 @@ jobs:
         run: make lint
 
       # Только пакетные тесты: TCC, модель whisper и звуковое железо в CI недоступны (§11).
-      # По одному: на трёх ядрах раннера параллельные сетевые тесты не укладывались в свои таймауты.
+      # Сетевые — по одному: на ядрах раннера параллельные не укладывались в свои таймауты. Остальным
+      # --no-parallel нельзя: CLI-тесты на раннере с ним зависли.
       - name: Тесты
-        run: swift test --no-parallel
+        run: |
+          swift test --skip '^EarmarkTranscriptionTests\.'
+          swift test --no-parallel --filter '^EarmarkTranscriptionTests\.'
 
       # Без signing.local: ad-hoc и без Hardened Runtime. Ловит поломку project.yml —
       # CLI должен лечь в Contents/Helpers, whisper.framework — в Contents/Frameworks.

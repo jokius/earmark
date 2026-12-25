@@ -36,6 +36,22 @@ struct SystemTrackTests {
         try expectAligned(track, writer, url, frames: 144_000, missing: 48_000..<96_000)
     }
 
+    @Test("тишина — не потеря: нули от tap пишутся, и канал считается живым")
+    func silenceIsNotLoss() throws {
+        let track = SystemTrack()
+        let (writer, url) = try start(track)
+        defer { try? FileManager.default.removeItem(at: url) }
+        Thread.sleep(forTimeInterval: 1.1)
+        #expect(track.secondsSinceWrite > 1)
+        let zeros = try #require(AVAudioPCMBuffer(pcmFormat: format(), frameCapacity: 48_000))
+        zeros.frameLength = 48_000
+        track.receive(zeros, hostTime: 1_000_000)
+        track.finish()
+        #expect(track.secondsSinceWrite < 1)
+        #expect(track.level.load(ordering: .relaxed) == 0)
+        #expect(writer.framesWritten == 48_000)
+    }
+
     @Test("ничего не доходит до файла — это видно, хотя tap жив; прошлая запись следующей не мешает")
     func lostWritesAreVisible() throws {
         let track = SystemTrack()

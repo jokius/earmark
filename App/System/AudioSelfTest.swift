@@ -48,7 +48,7 @@ enum AudioSelfTest {
     }
 
     /// Пишет в `url` настоящий tap рекордера записи, пока идёт `body`. После возврата CAF закрыт и
-    /// читается: async-кольцо ExtAudioFile дописывает на диск только close() (D5). Первый старт tap
+    /// читается. Первый старт tap
     /// показывает запрос на запись системного звука — им же пользуется Permissions.
     @MainActor
     static func captureSystemAudio(to url: URL, during body: @MainActor () async -> Void)

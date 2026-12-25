@@ -46,6 +46,8 @@ final class MicRecorder: @unchecked Sendable {
     private let firstHostTime = Atomic<UInt64>(0)
     /// Host time прихода последнего буфера: жив ли микрофон.
     private let lastTapHostTime = Atomic<UInt64>(0)
+    /// Когда в файл последний раз что-то записалось.
+    private let lastWriteAt = Atomic<UInt64>(0)
     private let running = Atomic<Bool>(false)
     private let generation = Atomic<Int>(0)
     private let ticksPerSecond = AudioGetHostClockFrequency()
@@ -88,11 +90,11 @@ final class MicRecorder: @unchecked Sendable {
     init(inputs: any MicInputs = HALMicInputs()) { self.inputs = inputs }
 
     /// RMS последней полной секунды, 0…1. Пока рекордер не пишет — 0: монитор созвона на простое
-    /// должен видеть тишину, а не уровень прошлой записи. Буферов нет дольше 2 с (рестарт,
-    /// устройство ещё не поднялось) — тоже 0, а не застывший уровень последней живой секунды.
+    /// должен видеть тишину, а не уровень прошлой записи. В файл ничего не пишется дольше
+    /// 2 с (рестарт, устройство ещё не поднялось, диск) — тоже 0, а не застывший уровень последней живой секунды.
     var levelRMS: Float {
         guard isRunning else { return 0 }
-        let last = lastTapHostTime.load(ordering: .relaxed)
+        let last = lastWriteAt.load(ordering: .relaxed)
         let now = AudioGetCurrentHostTime()
         guard now >= last, Double(now - last) < 2 * ticksPerSecond else { return 0 }
         return level.load(ordering: .relaxed)
@@ -280,16 +282,20 @@ final class MicRecorder: @unchecked Sendable {
                 }
                 writtenGeneration = tap.generation
             }
-            if firstHostTime.load(ordering: .relaxed) == 0 {
-                firstHostTime.store(hostTime ?? AudioGetCurrentHostTime(), ordering: .releasing)
-            }
             let start = hostTime ?? AudioGetCurrentHostTime()
+            if firstHostTime.load(ordering: .relaxed) == 0 {
+                firstHostTime.store(start, ordering: .releasing)
+                expectedHostTime = start
+            }
+            try tap.write(buffer, hostTime: hostTime)
+            // Только после удачной записи: иначе потерянное при ошибке не считалось бы дырой.
             let length = Double(buffer.frameLength) / buffer.format.sampleRate * ticksPerSecond
             expectedHostTime = start + UInt64(length)
-            try tap.write(buffer, hostTime: hostTime)
+            lastWriteAt.store(AudioGetCurrentHostTime(), ordering: .relaxed)
+            reportedWriteError = false
             measure(buffer)
         } catch {
-            // Диск полон или writer закрыт — сообщаем один раз, а не на каждый буфер.
+            // Диск полон или writer закрыт — сообщаем один раз на сбой, а не на каждый буфер.
             if !reportedWriteError {
                 Self.log.error("mic.caf: \(error.localizedDescription, privacy: .public)")
             }
@@ -358,7 +364,7 @@ final class TapContext: @unchecked Sendable {
     }
 
     private func makeOwned(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let converter else { return copy(buffer) }
+        guard let converter else { return buffer.owned() }
         let ratio = target.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up)) + 64
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
@@ -379,15 +385,18 @@ final class TapContext: @unchecked Sendable {
         }
         return status == .error || output.frameLength == 0 ? nil : output
     }
+}
 
-    private func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let output = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength)
+extension AVAudioPCMBuffer {
+    /// Копия в своей памяти: память буфера из IO-потока принадлежит HAL.
+    func owned() -> AVAudioPCMBuffer? {
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameLength)
         else {
             return nil
         }
-        output.frameLength = buffer.frameLength
+        output.frameLength = frameLength
         let source = UnsafeMutableAudioBufferListPointer(
-            UnsafeMutablePointer(mutating: buffer.audioBufferList))
+            UnsafeMutablePointer(mutating: audioBufferList))
         let destination = UnsafeMutableAudioBufferListPointer(output.mutableAudioBufferList)
         for (from, to) in zip(source, destination) {
             if let src = from.mData, let dst = to.mData {

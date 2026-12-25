@@ -14,6 +14,9 @@ struct EarmarkApp: App {
             if delegate.model.session.isMicSilent {
                 Image(nsImage: MenuIcon.micSilent)
                     .accessibilityLabel("Earmark is recording without the microphone")
+            } else if delegate.model.session.isSystemLost {
+                Image(nsImage: MenuIcon.systemLost)
+                    .accessibilityLabel("Earmark is recording without the system audio")
             } else if delegate.model.showsRecordingIcon {
                 Image(nsImage: MenuIcon.recording)
                     .accessibilityLabel("Earmark is recording")
@@ -62,6 +65,9 @@ enum MenuIcon {
 
     @MainActor static let micSilent = symbol(
         "mic.slash.fill", description: "Earmark is recording without the microphone")
+
+    @MainActor static let systemLost = symbol(
+        "speaker.slash.fill", description: "Earmark is recording without the system audio")
 
     @MainActor private static func symbol(_ name: String, description: String) -> NSImage {
         let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)

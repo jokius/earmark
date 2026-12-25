@@ -71,6 +71,7 @@ final class RecordingSession {
         var callActive = false
         var warnedDigitalSilence = false
         var micSilent = false
+        var systemLost = false
     }
 
     init(store: @escaping () -> RecordingStore, config: @escaping () -> Config) {
@@ -111,6 +112,12 @@ final class RecordingSession {
 
     /// Микрофон сейчас не пишется: значок и status говорят об этом, пока созвон ещё идёт.
     var isMicSilent: Bool { active?.micSilent ?? false }
+    /// Собеседники сейчас не пишутся. Не то же, что тишина на созвоне: до файла не доходит ничего.
+    var isSystemLost: Bool { active?.systemLost ?? false }
+    /// Каналы, которые сейчас не пишутся, — в status.warnings.
+    var channelWarnings: [String] {
+        (isMicSilent ? ["mic_silent"] : []) + (isSystemLost ? ["system_not_recording"] : [])
+    }
 
     var current: CurrentRecordingInfo? { active.map(Self.info) }
 
@@ -256,6 +263,12 @@ final class RecordingSession {
             recording.micSilent = micSilent
             let state = micSilent ? "silent" : "back"
             Self.log.warning("the microphone is \(state, privacy: .public)")
+        }
+        let systemLost = !system.isWriting
+        if systemLost != recording.systemLost {
+            recording.systemLost = systemLost
+            let state = systemLost ? "not being recorded" : "back"
+            Self.log.error("the system audio is \(state, privacy: .public)")
         }
         active = recording
         let manifest = recording.manifest

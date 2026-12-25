@@ -2,9 +2,7 @@
 // Copyright (c) 2026 Samat Galimov
 // Портировано из gsamat/amanu@fbccc13: Sources/amanu/Audio/SystemAudioRecorder.swift (MIT).
 // Глобальный mono-tap без себя и порядок разборки — insidegui/AudioCap@6f609e8
-// AudioCap/ProcessTap/ProcessTap.swift (BSD-2, Copyright (c) 2024 Guilherme Rambo). Запись из IOProc
-// через ExtAudioFileWriteAsync — Apple sample «Capturing system audio with Core Audio taps»
-// (Copyright © 2024 Apple Inc.).
+// AudioCap/ProcessTap/ProcessTap.swift (BSD-2, Copyright (c) 2024 Guilherme Rambo).
 @preconcurrency import AVFoundation
 import Accelerate
 import AudioToolbox
@@ -15,13 +13,14 @@ import Foundation
 import Synchronization
 import os
 
-/// Собеседники: Core Audio process tap → приватный aggregate только из tap → IOProc → CAFWriter.
+/// Собеседники: Core Audio process tap → приватный aggregate только из tap → IOProc → CAFWriter
+/// (синхронно, со своей очереди — SystemTrack).
 ///
 /// Tap глобальный (всё, что звучит, кроме самого earmark): per-app tap тихо промахивается мимо
 /// helper'ов браузеров, а час тишины на канале собеседников хуже уведомлений в нём.
 ///
 /// Watchdog раз в 5 с: колбэков нет 45 с — пересобираем tap и aggregate и пишем дальше в тот же файл,
-/// дыру закрываем тишиной по host time. То же — по kAudioHardwarePropertyServiceRestarted: после
+/// дыру закрывает тишиной первый буфер после неё. То же — по kAudioHardwarePropertyServiceRestarted: после
 /// перезапуска coreaudiod все наши объекты недействительны.
 ///
 /// Keep-alive output не нужен: по замеру S1 tap-only aggregate с tapautostart = 0 зовёт IOProc
@@ -30,17 +29,20 @@ import os
 final class SystemAudioRecorder: @unchecked Sendable {
     static let stallTimeout: TimeInterval = 45
     static let watchdogInterval: TimeInterval = 5
+    /// Столько без единого кадра в файле — канал не пишется. Tap зовёт IOProc и в тишине.
+    static let lostLimit: TimeInterval = 10
 
     private static let log = Logger(subsystem: "com.konayre.earmark", category: "system-audio")
 
     private let control = DispatchQueue(label: "com.konayre.earmark.system-audio")
     private let ioQueue = DispatchQueue(label: "com.konayre.earmark.system-audio.io", qos: .userInteractive)
     private let running = Atomic<Bool>(false)
-    /// Читаются с любого потока без control.sync: пересборка может держать control секунды (тишина).
-    private let meters = Meters()
+    private let ticksPerSecond = AudioGetHostClockFrequency()
+    /// Атомики track читаются с любого потока без control.sync: пересборка может держать control.
+    private let track = SystemTrack()
 
     // Только на `control`.
-    private var io: IOState?
+    private var writer: CAFWriter?
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
@@ -50,19 +52,17 @@ final class SystemAudioRecorder: @unchecked Sendable {
     private var serviceRestartListener: AudioObjectPropertyListenerBlock?
 
     /// RMS последней полной секунды, 0…1. Пока рекордер не пишет — 0: монитор созвона на простое
-    /// должен видеть тишину, а не уровень прошлой записи. Колбэков нет дольше 2 с (stall, пересборка не
-    /// удалась) — тоже 0: в файл идёт тишина паддинга, и стоп-правила с far_end_digital_silence должны
-    /// видеть её, а не застывший уровень последней живой секунды.
+    /// должен видеть тишину, а не уровень прошлой записи. В файл ничего не пишется дольше 2 с (stall,
+    /// пересборка не удалась, диск) — тоже 0: на месте дыры будет тишина, и стоп-правила с
+    /// far_end_digital_silence должны видеть её, а не застывший уровень последней живой секунды.
     var levelRMS: Float {
-        guard isRunning else { return 0 }
-        let last = meters.lastHostTime.load(ordering: .relaxed)
-        let now = AudioGetCurrentHostTime()
-        guard now >= last, Double(now - last) < 2 * Double(AudioGetHostClockFrequency()) else { return 0 }
-        return meters.level.load(ordering: .relaxed)
+        isRunning && track.secondsSinceWrite < 2 ? track.level.load(ordering: .relaxed) : 0
     }
+    /// Звук доходит до файла. Немой созвон — тоже true: пишутся нули.
+    var isWriting: Bool { isRunning && track.secondsSinceWrite < Self.lostLimit }
     /// Host time первого сэмпла трека; nil, пока IOProc ни разу не вызывался.
     var startHostTime: UInt64? {
-        let first = meters.firstHostTime.load(ordering: .acquiring)
+        let first = track.firstHostTime.load(ordering: .acquiring)
         return first == 0 ? nil : first
     }
     var isRunning: Bool { running.load(ordering: .relaxed) }
@@ -73,15 +73,15 @@ final class SystemAudioRecorder: @unchecked Sendable {
     func start(writer: CAFWriter) throws(EarmarkError) {
         // DispatchQueue.sync только rethrows и стирает тип ошибки — несём её наружу через Result.
         try control.sync { () -> Result<Void, EarmarkError> in
-            guard io == nil else { return .success(()) }
-            meters.reset()
-            let state = IOState(writer: writer, meters: meters)
+            guard self.writer == nil else { return .success(()) }
+            track.begin(writer: writer)
             do throws(EarmarkError) {
-                try build(state, isFirst: true)
+                try build(writer, isFirst: true)
             } catch {
+                track.finish()
                 return .failure(error)
             }
-            io = state
+            self.writer = writer
             listenForServiceRestart()
             startWatchdog()
             running.store(true, ordering: .relaxed)
@@ -89,16 +89,17 @@ final class SystemAudioRecorder: @unchecked Sendable {
         }.get()
     }
 
-    /// Останавливает IO и ждёт, пока IO-очередь доработает: после возврата writer можно закрывать.
+    /// Останавливает IO и ждёт, пока отданное им допишется: после возврата writer можно закрывать.
     /// Сам writer рекордер не закрывает.
     func stop() {
         control.sync {
-            guard io != nil else { return }
+            guard writer != nil else { return }
             watchdog?.cancel()
             watchdog = nil
             stopListeningForServiceRestart()
             teardown()
-            io = nil
+            track.finish()
+            writer = nil
             running.store(false, ordering: .relaxed)
         }
     }
@@ -106,7 +107,7 @@ final class SystemAudioRecorder: @unchecked Sendable {
     // MARK: - Сборка и разборка
 
     /// tap → формат → aggregate → IOProc → старт. На любой ошибке разбирает собранное.
-    private func build(_ state: IOState, isFirst: Bool) throws(EarmarkError) {
+    private func build(_ writer: CAFWriter, isFirst: Bool) throws(EarmarkError) {
         let description = CATapDescription(
             monoGlobalTapButExcludeProcesses: AudioProcessList.ownProcessObject().map { [$0] } ?? [])
         description.uuid = UUID()
@@ -124,15 +125,12 @@ final class SystemAudioRecorder: @unchecked Sendable {
             let format = try Self.tapFormat(newTap)
             if isFirst {
                 // Клиентский формат writer'а меняется только до первой записи (замер в Task 9).
-                try Self.call { try state.writer.setClientFormat(format) }
-                try Self.call { try state.writer.primeAsync() }
-                try state.prepare(for: format)
-            } else if format.sampleRate != state.sampleRate || format.channelCount != state.channels {
+                try Self.call { try writer.setClientFormat(format) }
+            } else if format != writer.clientFormat {
                 // Формат tap сменился между пересборками, а клиентский формат ExtAudioFile уже не
                 // поменять: писать в старом — значит испортить шкалу времени. Ждём следующего тика.
                 throw EarmarkError.operationFailed(
-                    "tap format changed: \(state.sampleRate) Hz/\(state.channels) ch → \(format.sampleRate) Hz/"
-                        + "\(format.channelCount) ch")
+                    "tap format changed: \(writer.clientFormat) → \(format)")
             }
             // Рецепт S1: только tap, без sub-device вывода, drift compensation = 1.
             let aggregate: [String: Any] = [
@@ -157,12 +155,12 @@ final class SystemAudioRecorder: @unchecked Sendable {
             aggregateID = newAggregate
 
             var newProc: AudioDeviceIOProcID?
-            status = AudioDeviceCreateIOProcIDWithBlock(&newProc, newAggregate, ioQueue, Self.ioBlock(state))
+            status = AudioDeviceCreateIOProcIDWithBlock(
+                &newProc, newAggregate, ioQueue, Self.ioBlock(track, format: format))
             guard status == noErr, let newProc else {
                 throw EarmarkError.operationFailed("cannot create the IOProc (OSStatus \(status))")
             }
             procID = newProc
-            if !isFirst { state.meters.needsResidualPad.store(true, ordering: .releasing) }
             ioStartedAt = AudioGetCurrentHostTime()
             // Первый старт aggregate с tap и показывает системный запрос «запись системного звука».
             status = AudioDeviceStart(newAggregate, newProc)
@@ -187,7 +185,7 @@ final class SystemAudioRecorder: @unchecked Sendable {
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
         tapID = AudioObjectID(kAudioObjectUnknown)
-        // Блок, уже стоящий в IO-очереди, должен доработать до того, как writer закроют.
+        // Блок, уже стоящий в IO-очереди, должен отдать свой буфер до того, как writer закроют.
         ioQueue.sync { /* барьер: дожидаемся последнего колбэка */  }
     }
 
@@ -203,45 +201,24 @@ final class SystemAudioRecorder: @unchecked Sendable {
     }
 
     private func checkStall() {
-        guard let io else { return }
+        guard let writer else { return }
         guard procID != nil else {
-            rebuild(io, reason: "previous rebuild failed")
+            rebuild(writer, reason: "previous rebuild failed")
             return
         }
-        let last = max(io.meters.lastHostTime.load(ordering: .relaxed), ioStartedAt)
-        let silent = Double(AudioGetCurrentHostTime() &- last) / AudioGetHostClockFrequency()
-        if silent >= Self.stallTimeout { rebuild(io, reason: "no callbacks for \(Int(silent)) s") }
-        let status = io.meters.lastWriteStatus.exchange(noErr, ordering: .relaxed)
-        if status != noErr { Self.log.error("system.caf: writeAsync returned \(status)") }
+        let last = max(track.lastHostTime.load(ordering: .relaxed), ioStartedAt)
+        let silent = Double(AudioGetCurrentHostTime() &- last) / ticksPerSecond
+        if silent >= Self.stallTimeout { rebuild(writer, reason: "no callbacks for \(Int(silent)) s") }
     }
 
-    /// Разобрать, закрыть дыру тишиной до «сейчас», собрать заново. Остаток дыры — время старта нового
-    /// IO — закрывает первый колбэк (`needsResidualPad`).
-    private func rebuild(_ state: IOState, reason: String) {
+    /// Разобрать и собрать заново. Дыру закрывает первый буфер нового IO.
+    private func rebuild(_ writer: CAFWriter, reason: String) {
         Self.log.warning("system tap: rebuilding (\(reason, privacy: .public))")
         teardown()
-        let first = state.meters.firstHostTime.load(ordering: .acquiring)
-        // Два прохода: тишина пишется лишь ~30x быстрее реального времени, 45 с дыры — это ~1,5 с записи
-        // (замер), и на столько дыра успевает снова вырасти. Такой остаток больше секунды, и padResidual
-        // отбросил бы его целиком. Второй проход дотягивает его за ~60 мс.
-        for _ in 0..<2 where first != 0 {
-            let gap = PaddingMath.gapFrames(
-                startHostTime: first, framesWritten: state.writer.framesWritten,
-                actualHostTime: AudioGetCurrentHostTime(), sampleRate: state.sampleRate,
-                hostTicksPerSecond: AudioGetHostClockFrequency())
-            guard gap > 0 else { break }
-            do {
-                try state.writer.writeSilence(frames: AVAudioFrameCount(clamping: gap))
-            } catch {
-                let reason = error.localizedDescription
-                Self.log.error("system.caf: silence not written: \(reason, privacy: .public)")
-                break
-            }
-        }
         do throws(EarmarkError) {
-            try build(state, isFirst: false)
+            try build(writer, isFirst: false)
         } catch {
-            // procID остаётся nil — следующий тик watchdog попробует снова и заодно дотянет тишину.
+            // procID остаётся nil — следующий тик watchdog попробует снова.
             Self.log.error("system tap: rebuild failed: \(error.message, privacy: .public)")
         }
     }
@@ -253,8 +230,8 @@ final class SystemAudioRecorder: @unchecked Sendable {
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             // Слушатель уже на `control`; пересборку — следующим блоком, не изнутри слушателя HAL.
             self?.control.async { [weak self] in
-                guard let self, let io = self.io else { return }
-                self.rebuild(io, reason: "coreaudiod restarted")
+                guard let self, let writer = self.writer else { return }
+                self.rebuild(writer, reason: "coreaudiod restarted")
             }
         }
         let status = AudioObjectAddPropertyListenerBlock(
@@ -274,26 +251,15 @@ final class SystemAudioRecorder: @unchecked Sendable {
 
     // MARK: - IOProc
 
-    /// IOProc синхронный, даже с очередью (AudioHardware.h): в нём только writeAsync, атомики и арифметика.
+    /// IOProc синхронный, даже с очередью (AudioHardware.h): в нём только копия буфера, диск — на очереди track.
     /// Блок строится в nonisolated static-функции: замыкание, созданное в @MainActor-контексте, Swift 6
     /// изолирует на main и в рантайме ловит trap на IO-потоке.
-    private static func ioBlock(_ state: IOState) -> AudioDeviceIOBlock {
+    private static func ioBlock(_ track: SystemTrack, format: AVAudioFormat) -> AudioDeviceIOBlock {
         { _, input, inputTime, _, _ in
-            let frames = input.pointee.mBuffers.mDataByteSize / state.bytesPerFrame
-            guard frames > 0 else { return }
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: input) else { return }
             let time = inputTime.pointee
             let host = time.mFlags.contains(.hostTimeValid) ? time.mHostTime : AudioGetCurrentHostTime()
-            let meters = state.meters
-            let first = meters.firstHostTime.load(ordering: .relaxed)
-            if first == 0 {
-                meters.firstHostTime.store(host, ordering: .releasing)
-            } else if meters.needsResidualPad.exchange(false, ordering: .acquiringAndReleasing) {
-                state.padResidual(start: first, host: host)
-            }
-            meters.lastHostTime.store(host, ordering: .relaxed)
-            let status = state.writer.writeAsync(input, frames: frames)
-            if status != noErr { meters.lastWriteStatus.store(status, ordering: .relaxed) }
-            state.measure(input, frames: frames)
+            track.receive(buffer, hostTime: host)
         }
     }
 
@@ -315,83 +281,105 @@ final class SystemAudioRecorder: @unchecked Sendable {
     }
 }
 
-/// Счётчики, общие для IOProc и остального приложения: только атомики, поэтому честно Sendable.
-private final class Meters: Sendable {
+/// Дорожка собеседников: буферы с IO-потока → своя очередь → CAFWriter, дыры закрыты тишиной по host time.
+///
+/// Не ExtAudioFileWriteAsync: стоит его фоновому потоку опоздать на секунду, и кольцо (−66570) больше не
+/// пишет ничего до конца файла. 25.12.2026 так пропали 75 минут собеседников. Синхронная запись со своей
+/// очереди после затора диска или всей системы дописывает всё, что накопилось.
+///
+/// shortcut: очередь без предела, ~11 МБ на минуту затора; понадобится предел, если диск виснет на часы.
+final class SystemTrack: Sendable {
+    private static let log = Logger(subsystem: EarmarkPaths.bundleID, category: "system-audio")
+
     let level = Atomic<Float>(0)
     let firstHostTime = Atomic<UInt64>(0)
+    /// Host time последнего буфера от tap: жив ли IO.
     let lastHostTime = Atomic<UInt64>(0)
-    let lastWriteStatus = Atomic<Int32>(0)
-    let needsResidualPad = Atomic<Bool>(false)
+    /// Когда в файл последний раз что-то записалось; до первой записи — старт.
+    private let lastWriteAt = Atomic<UInt64>(0)
 
-    func reset() {
+    /// Тесты останавливают её, чтобы изобразить затор диска.
+    let writeQueue = DispatchQueue(label: "com.konayre.earmark.system-audio.write", qos: .userInitiated)
+    private let ticksPerSecond = AudioGetHostClockFrequency()
+    private let state = Mutex(State())
+
+    /// Только на `writeQueue`; замок нужен компилятору, не нам.
+    private struct State {
+        /// nil вне записи: опоздавший буфер в закрытый writer не идёт.
+        var writer: CAFWriter?
+        /// Когда должен начаться следующий буфер, если tap ничего не пропустит.
+        var expectedHostTime: UInt64 = 0
+        var windowSum: Float = 0
+        var windowFrames = 0
+        var failing = false
+    }
+
+    var secondsSinceWrite: TimeInterval {
+        let last = lastWriteAt.load(ordering: .relaxed)
+        let now = AudioGetCurrentHostTime()
+        return now > last ? Double(now - last) / ticksPerSecond : 0
+    }
+
+    func begin(writer: CAFWriter) {
         level.store(0, ordering: .relaxed)
         firstHostTime.store(0, ordering: .relaxed)
         lastHostTime.store(0, ordering: .relaxed)
-        lastWriteStatus.store(0, ordering: .relaxed)
-        needsResidualPad.store(false, ordering: .relaxed)
-    }
-}
-
-/// Всё, что трогает IOProc. Отдельный объект: блок держит его, а не рекордер, и переживает пересборки.
-private final class IOState: @unchecked Sendable {
-    let writer: CAFWriter
-    let meters: Meters
-    let ticksPerSecond = AudioGetHostClockFrequency()
-
-    // Задаются в `prepare` до старта IO и дальше не меняются.
-    private(set) var sampleRate: Double = 0
-    private(set) var channels: AVAudioChannelCount = 0
-    private(set) var bytesPerFrame: UInt32 = 1
-    /// 1 с нулей в формате tap, выделена заранее: в IOProc аллоцировать нельзя.
-    private var silence: AVAudioPCMBuffer?
-    private var silenceList: UnsafePointer<AudioBufferList>?
-
-    // Только IO-поток: окно для RMS последней секунды.
-    private var windowSum: Float = 0
-    private var windowFrames: UInt32 = 0
-
-    init(writer: CAFWriter, meters: Meters) {
-        self.writer = writer
-        self.meters = meters
+        lastWriteAt.store(AudioGetCurrentHostTime(), ordering: .relaxed)
+        writeQueue.sync { state.withLock { $0 = State(writer: writer) } }
     }
 
-    func prepare(for format: AVAudioFormat) throws(EarmarkError) {
-        let frames = AVAudioFrameCount(format.sampleRate)
-        guard let silence = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else {
-            throw .operationFailed("cannot allocate the silence buffer")
+    /// Дожидается записи всего, что уже отдал IO.
+    func finish() {
+        writeQueue.sync { state.withLock { $0.writer = nil } }
+    }
+
+    /// Поток IO: память буфера принадлежит HAL, поэтому копируем здесь, пишем со своей очереди.
+    func receive(_ buffer: AVAudioPCMBuffer, hostTime: UInt64) {
+        guard buffer.frameLength > 0, let owned = buffer.owned() else { return }
+        if firstHostTime.load(ordering: .relaxed) == 0 { firstHostTime.store(hostTime, ordering: .releasing) }
+        lastHostTime.store(hostTime, ordering: .relaxed)
+        writeQueue.async { [self] in state.withLock { write(owned, hostTime: hostTime, state: &$0) } }
+    }
+
+    private func write(_ buffer: AVAudioPCMBuffer, hostTime: UInt64, state: inout State) {
+        guard let writer = state.writer else { return }
+        let rate = writer.clientFormat.sampleRate
+        if state.expectedHostTime == 0 { state.expectedHostTime = hostTime }
+        do {
+            // Скачок больше 50 мс (допуск PaddingMath) — IO пропустил циклы, tap пересобран или запись не шла.
+            if hostTime > state.expectedHostTime + UInt64(ticksPerSecond * 0.05) {
+                let gap = PaddingMath.gapFrames(
+                    startHostTime: firstHostTime.load(ordering: .acquiring),
+                    framesWritten: writer.framesWritten, actualHostTime: hostTime, sampleRate: rate,
+                    hostTicksPerSecond: ticksPerSecond)
+                if gap > 0 { Self.log.notice("system: gap, \(gap, privacy: .public) frames of silence") }
+                try writer.writeSilence(frames: AVAudioFrameCount(clamping: gap))
+            }
+            try writer.write(buffer)
+            // Только после удачной записи: иначе потерянное при ошибке не считалось бы дырой.
+            state.expectedHostTime = hostTime + UInt64(Double(buffer.frameLength) / rate * ticksPerSecond)
+            lastWriteAt.store(AudioGetCurrentHostTime(), ordering: .relaxed)
+            state.failing = false
+            measure(buffer, state: &state)
+        } catch {
+            // Один раз на сбой, а не на каждый буфер.
+            if !state.failing {
+                Self.log.error("system.caf: \(error.localizedDescription, privacy: .public)")
+            }
+            state.failing = true
         }
-        silence.frameLength = frames
-        for buffer in UnsafeMutableAudioBufferListPointer(silence.mutableAudioBufferList) {
-            if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
-        }
-        self.silence = silence
-        silenceList = silence.audioBufferList
-        sampleRate = format.sampleRate
-        channels = format.channelCount
-        bytesPerFrame = format.streamDescription.pointee.mBytesPerFrame
-    }
-
-    /// Остаток дыры после пересборки — до секунды; больше значит, что что-то не так, и не паддим вслепую.
-    func padResidual(start: UInt64, host: UInt64) {
-        guard let silenceList else { return }
-        let gap = PaddingMath.gapFrames(
-            startHostTime: start, framesWritten: writer.framesWritten, actualHostTime: host,
-            sampleRate: sampleRate, hostTicksPerSecond: ticksPerSecond)
-        guard gap > 0, gap <= Int64(sampleRate) else { return }
-        let status = writer.writeAsync(silenceList, frames: UInt32(gap))
-        if status != noErr { meters.lastWriteStatus.store(status, ordering: .relaxed) }
     }
 
     /// Окно ровно в секунду: «ровно ноль» (цифровая тишина) остаётся нулём, любой звук — нет.
-    func measure(_ input: UnsafePointer<AudioBufferList>, frames: UInt32) {
-        guard let data = input.pointee.mBuffers.mData?.assumingMemoryBound(to: Float.self) else { return }
+    private func measure(_ buffer: AVAudioPCMBuffer, state: inout State) {
+        guard let data = buffer.floatChannelData?[0] else { return }
         var sum: Float = 0
-        vDSP_svesq(data, 1, &sum, vDSP_Length(frames))
-        windowSum += sum
-        windowFrames += frames
-        guard Double(windowFrames) >= sampleRate else { return }
-        meters.level.store((windowSum / Float(windowFrames)).squareRoot(), ordering: .relaxed)
-        windowSum = 0
-        windowFrames = 0
+        vDSP_svesq(data, 1, &sum, vDSP_Length(buffer.frameLength))
+        state.windowSum += sum
+        state.windowFrames += Int(buffer.frameLength)
+        guard Double(state.windowFrames) >= buffer.format.sampleRate else { return }
+        level.store((state.windowSum / Float(state.windowFrames)).squareRoot(), ordering: .relaxed)
+        state.windowSum = 0
+        state.windowFrames = 0
     }
 }

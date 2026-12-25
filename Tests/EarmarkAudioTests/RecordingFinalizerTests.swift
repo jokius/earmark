@@ -86,8 +86,8 @@ struct RecordingFinalizerTests {
         let (store, folder, manifest) = (recording.store, recording.folder, recording.manifest)
         let mic = folder.appendingPathComponent(RecordingFiles.mic)
         let system = folder.appendingPathComponent(RecordingFiles.system)
-        async let killedMic = killedRecording(at: mic, mode: "sync")
-        async let killedSystem = killedRecording(at: system, mode: "async")
+        async let killedMic = killedRecording(at: mic)
+        async let killedSystem = killedRecording(at: system)
         _ = try await (killedMic, killedSystem)
         let newest = try [mic, system]
             .compactMap {

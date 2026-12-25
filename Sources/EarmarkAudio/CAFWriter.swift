@@ -1,6 +1,3 @@
-// Copyright © 2024 Apple Inc.
-// Портировано из Apple sample «Capturing system audio with Core Audio taps» (AudioTapSample,
-// MIT-style license): запись из IOProc через ExtAudioFileWriteAsync с прогревом вне IO-потока.
 @preconcurrency import AVFoundation
 import AudioToolbox
 import Foundation
@@ -40,13 +37,10 @@ public enum EarmarkAudioError: Error, Equatable, Sendable, LocalizedError {
 /// Почему CAF и LPCM: после SIGKILL посреди записи AAC (.m4a и в CAF) и FLAC не читаются вовсе, а
 /// LPCM CAF читается целиком — у chunk'а `data` размер −1, «до конца файла» (замер на 27.0.1, дважды).
 ///
-/// Два режима, и смешивать их нельзя — ExtendedAudioFile.h: «must not mix synchronous and asynchronous
-/// writes to the same file». Микрофон пишет синхронно `write` со своей очереди. Системный звук после
-/// `primeAsync` пишет `writeAsync` прямо из IOProc; с этого момента и `write`, и `writeSilence` тоже идут
-/// через ExtAudioFileWriteAsync.
+/// Пишет только синхронно. ExtAudioFileWriteAsync после опоздания своего потока на секунду (−66570) не
+/// пишет в файл больше ничего, а обратно в синхронный режим файл не вернуть.
 ///
-/// Потоки: `writeAsync` — только из одного IO-потока; остальные методы — с одной очереди владельца;
-/// `framesWritten` можно читать откуда угодно.
+/// Потоки: все методы — с одной очереди владельца, не из IOProc; `framesWritten` можно читать откуда угодно.
 public final class CAFWriter: @unchecked Sendable {
     /// Формат буферов, которые принимает writer. Меняется только до первой записи: дальше
     /// ExtAudioFile отказывает (kExtAudioFileError_InvalidOperationOrder, −66565 — замер на 27.0.1).
@@ -55,7 +49,6 @@ public final class CAFWriter: @unchecked Sendable {
     private let file: ExtAudioFileRef
     private let frames = Atomic<Int64>(0)
     private let closed = Atomic<Bool>(false)
-    private let asyncMode = Atomic<Bool>(false)
 
     /// Файл — LPCM Int16 с частотой и числом каналов `format`; клиентский формат — сам `format`.
     public init(url: URL, format: AVAudioFormat) throws {
@@ -91,23 +84,11 @@ public final class CAFWriter: @unchecked Sendable {
     public var framesWritten: Int64 { frames.load(ordering: .relaxed) }
 
     public func setClientFormat(_ format: AVAudioFormat) throws {
-        guard frames.load(ordering: .relaxed) == 0, !asyncMode.load(ordering: .relaxed) else {
+        guard frames.load(ordering: .relaxed) == 0 else {
             throw EarmarkAudioError.invalidOperation("the client format is fixed after the first write")
         }
         try Self.apply(format, to: file)
         clientFormat = format
-    }
-
-    /// Первый вызов ExtAudioFileWriteAsync аллоцирует внутреннее кольцо — делаем его здесь, вне IO-потока.
-    public func primeAsync() throws {
-        guard frames.load(ordering: .relaxed) == 0 else {
-            throw EarmarkAudioError.invalidOperation("primeAsync after a synchronous write")
-        }
-        let status = ExtAudioFileWriteAsync(file, 0, nil)
-        guard status == noErr else {
-            throw EarmarkAudioError.osStatus(operation: "ExtAudioFileWriteAsync(prime)", status: status)
-        }
-        asyncMode.store(true, ordering: .releasing)
     }
 
     public func write(_ buffer: AVAudioPCMBuffer) throws {
@@ -118,34 +99,14 @@ public final class CAFWriter: @unchecked Sendable {
         else {
             throw EarmarkAudioError.invalidOperation("the buffer is not in the writer's client format")
         }
-        let status =
-            asyncMode.load(ordering: .acquiring)
-            ? ExtAudioFileWriteAsync(file, buffer.frameLength, buffer.audioBufferList)
-            : ExtAudioFileWrite(file, buffer.frameLength, buffer.audioBufferList)
+        let status = ExtAudioFileWrite(file, buffer.frameLength, buffer.audioBufferList)
         guard status == noErr else {
             throw EarmarkAudioError.osStatus(operation: "ExtAudioFileWrite", status: status)
         }
         frames.wrappingAdd(Int64(buffer.frameLength), ordering: .relaxed)
     }
 
-    /// Единственный метод для IOProc: без локов, без аллокаций, без исключений.
-    public func writeAsync(_ bufferList: UnsafePointer<AudioBufferList>, frames count: UInt32) -> OSStatus {
-        guard count > 0 else { return noErr }
-        guard !closed.load(ordering: .relaxed) else { return kExtAudioFileError_InvalidOperationOrder }
-        // Без primeAsync первый ExtAudioFileWriteAsync аллоцирует кольцо прямо в IO-потоке, а файл уходит
-        // в async-режим в обход флага — и следующий синхронный write смешает режимы.
-        guard asyncMode.load(ordering: .acquiring) else { return kAudio_ParamError }
-        let status = ExtAudioFileWriteAsync(file, count, bufferList)
-        if status == noErr { frames.wrappingAdd(Int64(count), ordering: .relaxed) }
-        return status
-    }
-
     /// Тишина кусками по 4096 кадров в клиентском формате.
-    ///
-    /// В async-режиме — с паузой 2 мс на кусок (~40x реального времени). Кольцо ExtAudioFileWriteAsync
-    /// держит лишь несколько секунд, а переполнение (−66570) молча убивает writer целиком: всё, что
-    /// пишется дальше, теряется, и даже уже отданное не доходит до диска (замер на 27.0.1: 60 с тишины
-    /// одним махом — файл с 0 кадров).
     public func writeSilence(frames count: AVAudioFrameCount) throws {
         guard count > 0 else { return }
         let chunk: AVAudioFrameCount = 4_096
@@ -156,19 +117,16 @@ public final class CAFWriter: @unchecked Sendable {
         for buffer in UnsafeMutableAudioBufferListPointer(zeros.mutableAudioBufferList) {
             if let data = buffer.mData { memset(data, 0, Int(buffer.mDataByteSize)) }
         }
-        let paced = asyncMode.load(ordering: .acquiring)
         var left = count
         while left > 0 {
             let step = min(chunk, left)
             zeros.frameLength = step
             try write(zeros)
-            if paced { usleep(2_000) }
             left -= step
         }
     }
 
-    /// ExtAudioFileDispose дописывает всё из async-кольца и закрывает файл. Повторный вызов — no-op.
-    /// Вызывать только после остановки IOProc: dispose параллельно с writeAsync — гонка.
+    /// Дописывает заголовок и закрывает файл. Повторный вызов — no-op.
     public func close() throws {
         guard !closed.exchange(true, ordering: .acquiringAndReleasing) else { return }
         let status = ExtAudioFileDispose(file)

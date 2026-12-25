@@ -83,14 +83,14 @@ func rms(_ samples: ArraySlice<Float>) -> Float {
 
 /// Запускает earmark-crash-helper, через `after` убивает его SIGKILL'ом — kill -9 посреди записи.
 /// Процесс возвращается, чтобы тест проверил: умер он именно от сигнала.
-func killedRecording(at url: URL, mode: String, after: Duration = .milliseconds(1_500)) async throws
+func killedRecording(at url: URL, after: Duration = .milliseconds(1_500)) async throws
     -> Process
 {
     let helper = productsDirectory().appendingPathComponent("earmark-crash-helper")
     try #require(FileManager.default.isExecutableFile(atPath: helper.path), "нет \(helper.path)")
     let process = Process()
     process.executableURL = helper
-    process.arguments = [url.path, mode]
+    process.arguments = [url.path]
     try process.run()
     try await Task.sleep(for: after)
     kill(process.processIdentifier, SIGKILL)
